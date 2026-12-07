@@ -2,6 +2,7 @@
 //
 // No setup needed beyond putting leonida_menu.elf where it can be found (first match wins):
 //   1. $KYTY_LEONIDA_MENU (full path, optional override)
+//   1b. ~/.config/KytyPS5-Beta/mods/, then ~/.config/KytyPS5-Beta/
 //   2. the folder containing the running .AppImage ($APPIMAGE)
 //   3. the emulator binary's folder and up to 6 parent folders (e.g. the repo root when run from a build tree)
 //   4. the current working directory, then $HOME
@@ -176,6 +177,12 @@ std::string FindMenuFile(bool log) {
 	if (const char* e = std::getenv("KYTY_LEONIDA_MENU"); e != nullptr && *e != '\0') {
 		c.emplace_back(e);
 	}
+	// menu-config-path-v1: per-user folder, survives AppImage updates and rebuilds
+	if (const char* h = std::getenv("HOME"); h != nullptr && *h != '\0') {
+		const fs::path cfg = fs::path(h) / ".config/KytyPS5-Beta";
+		c.emplace_back(cfg / "mods" / kMenuName);
+		c.emplace_back(cfg / kMenuName);
+	}
 	if (const char* a = std::getenv("APPIMAGE"); a != nullptr && *a != '\0') {
 		c.emplace_back(fs::path(a).parent_path() / kMenuName);
 	}
@@ -234,7 +241,7 @@ std::string FindMenuFile(bool log) {
 		}
 	}
 	if (log) {
-		LM_LOG("%s not found. Put it (or a LeonidaLoader_*.elf) next to your .AppImage. Looked in:", kMenuName);
+		LM_LOG("%s not found. Put it (or a LeonidaLoader_*.elf) in ~/.config/KytyPS5-Beta/mods/ or next to your .AppImage. Looked in:", kMenuName);
 		for (const auto& p: c) {
 			LM_LOG("  %s", p.string().c_str());
 		}

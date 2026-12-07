@@ -17,9 +17,12 @@ The menu is not part of this repo and is git-ignored. You have to bring your own
 In order, first match wins:
 
 1. `$KYTY_LEONIDA_MENU`, a full path
-2. the folder holding the running `.AppImage`
-3. the emulator binary's folder, then up to six parent folders
-4. the current working directory, then `$HOME`
+2. `~/.config/KytyPS5-Beta/mods/`, then `~/.config/KytyPS5-Beta/`
+3. the folder holding the running `.AppImage`
+4. the emulator binary's folder, then up to six parent folders
+5. the current working directory, then `$HOME`
+
+The config folder is the best place to keep it: it survives AppImage updates and rebuilds.
 
 If nothing is found the log prints every path it tried.
 
