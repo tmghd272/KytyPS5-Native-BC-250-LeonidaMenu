@@ -1,88 +1,126 @@
 # KytyPS5-Native-BC-250-LeonidaMenu
 
-A native PS5 emulator build for the **AMD BC-250** on Linux, based on the KytyPS5-Native BC-250 fork, with a built-in **loader for the Leonida in-game mod menu** and a set of fixes for streaming, audio and input found while getting GTA VI (`PPSA38500`) playable on the BC-250.
+A fork of the KytyPS5 Native BC-250 emulator for the AMD BC-250 on Linux. It adds a loader for the Leonida in-game mod menu and a handful of fixes we needed to get GTA VI (`PPSA38500`) running well on the BC-250: streaming, audio, and controller input.
 
-> **Branch policy:** there is one branch, `main`. No other branches and no tags. This repo starts from a clean snapshot of the working tree; the earlier history lives in the upstream projects listed under [Credits](#credits).
+The emulator itself is the work of the projects listed under [Credits](#credits). What this repo adds is small and mostly lives in `src/loader/modMenu.cpp` plus a few edits to the audio, memory and input code. The original README is kept below the credits for installation and launcher documentation.
 
-## The Leonida mod menu loader
+## Leonida mod menu
 
-`src/loader/modMenu.cpp` loads the external Leonida menu payload into the game's memory, fills in its imports and installs its hooks once the game has initialised them. The loader is **experimental**.
+The loader reads the menu payload into the game's memory, fills in its imports and hooks it once the game has finished initialising. It only runs for `PPSA38500`; for any other title it does nothing. It works with menu v0.5b and v0.6, and accepts either a loose `leonida_menu.elf` or the `LeonidaLoader_*.elf` that ships with each menu release. If both are present the `LeonidaLoader_*.elf` is used, since it carries the menu's data files with it. Updating the menu is just a matter of replacing that file.
 
-- **Game:** active only for `PPSA38500`. For every other title it does nothing.
-- **Menu versions:** menu v0.5b and v0.6. Both the loose `leonida_menu.elf` and the `LeonidaLoader_*.elf` released with each menu version work. The `LeonidaLoader_*.elf` wins if both are present, because it carries the menu and its data files, so updating the menu means dropping the new file in.
-- **Hook discovery:** hooks and import slots are found by pattern, not fixed addresses, so small game or menu updates are less likely to break it.
-- **What the menu itself offers** (its features, pages and options) comes from the Leonida menu, which is a separate project. See that project's own documentation. This repo only loads it and does not add or remove menu features.
+What the menu can do (its pages, options and cheats) is up to the menu itself. This repo only loads it. See the menu's own documentation for that.
 
-### Not included
+The menu is not part of this repo and is git-ignored. You have to bring your own copy.
 
-The menu binary and all game data are **not in this repo** and are git-ignored. You need to supply your own `leonida_menu.elf` (or `LeonidaLoader_*.elf`).
+### Where the loader looks
 
-### Where to put the menu file
+In order, first match wins:
 
-First match wins:
+1. `$KYTY_LEONIDA_MENU`, a full path
+2. the folder holding the running `.AppImage`
+3. the emulator binary's folder, then up to six parent folders
+4. the current working directory, then `$HOME`
 
-1. `$KYTY_LEONIDA_MENU` (full path)
-2. The folder containing the running `.AppImage`
-3. The emulator binary's folder and up to 6 parent folders
-4. The current working directory, then `$HOME`
+If nothing is found the log prints every path it tried.
 
-If nothing is found, the log lists every folder it looked in.
+### Environment variables
 
-### Settings
+- `KYTY_LEONIDA_DISABLE=1` turns the loader off
+- `KYTY_LEONIDA_FORCE=1` runs it even if the base address check would skip it
+- `KYTY_LEONIDA_DELAY_MS` and `KYTY_LEONIDA_TIMEOUT_MS` (default 300000) adjust timing
+- `KYTY_LEONIDA_NO_GUARD_PATCH=1` and `KYTY_LEONIDA_NO_SCRIPT_HOOK=1` are debugging switches
 
-| Variable | Effect |
-|---|---|
-| `KYTY_LEONIDA_DISABLE=1` | Turn the loader off |
-| `KYTY_LEONIDA_FORCE=1` | Run even when the base address check would skip it |
-| `KYTY_LEONIDA_DELAY_MS=<ms>` | Delay in milliseconds |
-| `KYTY_LEONIDA_TIMEOUT_MS=<ms>` | Timeout in milliseconds (default 300000) |
-| `KYTY_LEONIDA_NO_GUARD_PATCH=1`, `KYTY_LEONIDA_NO_SCRIPT_HOOK=1` | Debug switches |
-
-**Env file:** `~/.config/KytyPS5-Beta/kyty_env.txt` (one `KEY=VALUE` per line, `#` comments, `KYTY_*` keys only) is applied by the loader at startup. It is applied *after* Kyty's early initialisation, so it cannot change settings that are read at memory-backend start-up (for example deferred VA completion); use the launcher settings for those.
+You can also put `KEY=VALUE` lines (`KYTY_*` keys only, `#` for comments) in `~/.config/KytyPS5-Beta/kyty_env.txt`. The loader applies that file at startup, which happens after Kyty has already read some of its settings. Anything read earlier, such as deferred VA completion, has to be set in the launcher instead.
 
 ### Known limits
 
-- The menu's helper process (name lists and `/data/leonida` files) is not reproduced, and one 4-byte control value is not set. Kyty only mounts `/data` for homebrew folders.
-- Some game patches do not work yet.
-- A key press for the menu during loading can hang (not fully investigated).
+- The menu's helper process (its name lists and `/data/leonida` files) is not reproduced yet, and one 4-byte control value is left unset. Kyty only mounts `/data` for homebrew folders.
+- Some game patches still don't work.
+- Pressing the menu key while the game is loading can hang it. We haven't tracked this down.
 
-## What we changed
+## What changed from the base fork
 
-**Input and in-game menu**
-- Menu tabs and a centred layout in the Kyty game menu (`LB/RB` switches tabs, `Start+Select` closes it).
-- Touchpad fallback: a pad without a touchpad (Xbox layout, Steam Deck's virtual pad) clicks the PS5 touchpad with Back/Select. A DualSense keeps its real touchpad.
+Input and menus:
+- Tabs and a centred layout in Kyty's in-game menu. LB/RB switch tabs and Start+Select closes it.
+- Pads with no touchpad (Xbox layout, Steam Deck's virtual pad) click the PS5 touchpad with Back/Select. A DualSense keeps its real one.
 
-**Streaming and memory**
+Streaming and memory:
 - AMPR fixes in `libAmpr.cpp`.
-- Memory backend and VA handling changes, tested with deferred VA completion (see the kernel notes below).
+- Changes in the memory backend and VA handling, tested together with the patched kernel described below.
 
-**Audio**
+Audio:
 - ACM decoder cap.
-- Output latency cushion raised to 200 ms (override with `KYTY_AUDIO_LATENCY_MS`, 20 to 500), larger SDL device buffer (`KYTY_AUDIO_DEVICE_FRAMES`, 256 to 16384, default 2048).
-- 5 ms fade-in after an underrun or queue reset, and a higher priority for the audio delivery thread (`KYTY_AUDIO_THREAD_PRIO=0` turns it off).
-- Optional rate control to soak up short underruns (`KYTY_AUDIO_RATE_CTRL=0` turns it off; it changes pitch slightly, so some people will want it off).
-- Crackling at low frame rates is reduced, not gone.
+- The output cushion is 200 ms by default (`KYTY_AUDIO_LATENCY_MS`, 20 to 500) and the SDL device buffer is larger (`KYTY_AUDIO_DEVICE_FRAMES`, 256 to 16384, default 2048).
+- After an underrun the output fades in over 5 ms instead of clicking back on, and the audio delivery thread runs at a higher priority (`KYTY_AUDIO_THREAD_PRIO=0` to disable).
+- There is a rate control that stretches playback slightly to absorb short underruns. It shifts pitch a little, so you may prefer `KYTY_AUDIO_RATE_CTRL=0`.
+- Crackle below about 30 fps is much rarer but not gone.
 
-## Tested setup (one machine, not a guarantee)
+## Building from source
 
-- AMD BC-250 on CachyOS with the `linux-cachyos-bc250` kernel from MastaG's package repo. This adds explicit VA sync and deferred TLB flush, which removed most of the 1 to 3 second streaming pauses.
+These steps follow `RELEASE-BUILD.md` from the base project. The author builds incrementally in `build-fast`; a clean from-scratch build of this exact snapshot hasn't been run yet, so expect to fix a missing package or two.
+
+You need Clang or GCC, CMake, Ninja, Git and the development packages for LZ4, Vulkan and XCB. The launcher needs the .NET 10 SDK. On CachyOS or Arch that is roughly:
+
+```bash
+sudo pacman -S --needed base-devel clang cmake ninja git lz4 vulkan-headers libxcb dotnet-sdk
+```
+
+Clone with submodules and build the emulator:
+
+```bash
+git clone --recursive https://github.com/tmghd272/KytyPS5-Native-BC-250-LeonidaMenu
+cd KytyPS5-Native-BC-250-LeonidaMenu
+
+cmake -S . -B build-fast -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DKYTY_ZARCHIVE_LZ4=ON -DKYTY_ZARCHIVE_FAST=ON -DKYTY_PORTABLE_LIBM=ON
+cmake --build build-fast --target kyty_emulator > build.log 2>&1 && echo BUILD_OK
+```
+
+Redirecting to a log keeps the output readable. If the build fails, search it with `grep -E "error:" build.log`.
+
+`KYTY_ZARCHIVE_LZ4=ON` is what lets the emulator read KYL4 (`.lz4.zar`) archives. The base project also builds a second `build-serial` tree with `-DKYTY_ZARCHIVE_FAST=OFF`, which the launcher uses for its Safe Launch mode. You only need it if you are packaging a full release.
+
+Build the launcher:
+
+```bash
+dotnet publish beta/launcher/src/KytyPS5.Launcher/KytyPS5.Launcher.csproj \
+  -c Release -r linux-x64 --self-contained false -o launcher-publish
+```
+
+### Trying your build
+
+The simplest way is to start from a release AppImage and swap in your emulator binary:
+
+```bash
+./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --appimage-extract
+find squashfs-root -name 'kyty_emulator*'
+```
+
+Copy `build-fast/kyty_emulator` over the matching file `find` shows (keep a backup of the original), then start `squashfs-root/AppRun`. Close the emulator before you copy. Put the menu file next to the AppImage or point `KYTY_LEONIDA_MENU` at it.
+
+Full release packaging, including the HLX helper and the AppDir overlay, is covered in `RELEASE-BUILD.md` and `beta/packaging/README.md`.
+
+## Our test setup
+
+One machine, so treat this as a starting point and not a guarantee.
+
+- BC-250 on CachyOS with the `linux-cachyos-bc250` kernel from MastaG's package repo. Its explicit VA sync and deferred TLB flush removed most of the 1 to 3 second streaming pauses we saw on the stock kernel.
 - `/etc/modprobe.d/bc250-amdgpu.conf`: `options amdgpu sched_policy=2 vm_update_mode=0 cwsr_enable=0`
 - Kernel command line: `ttm.pages_limit=3670016`
-- Launcher: *Deferred VA completion* set to the kernel's mode, *Vulkan present mode* `Mailbox`.
-- Game archive: the KYL4 (LZ4) `.zar` format is read directly. Whether it improves streaming further was still being tested when this was written.
+- Launcher: Deferred VA completion set to the mode that matches the kernel, Vulkan present mode `Mailbox`.
 
-Known issues on this setup: texture pop-in when streaming, mouth flicker, crackle at very low FPS, and GEM_VA2 is not available in that kernel.
+Still open on this setup: texture pop-in while streaming, occasional mouth flicker, crackle at very low fps, and no GEM_VA2 in that kernel.
 
 ## Credits
 
-- **[Kyty](https://github.com/InoriRus/Kyty)** by InoriRus and contributors: the original emulator (MIT, see `LICENSES/Kyty-MIT.txt`).
-- **[superkeka/KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native)**: the native PS5 GPU/CPU project this line traces back to. Several fixes here were adapted from it.
-- **[MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native)** and **[MastaG/bc250-emulators](https://github.com/MastaG/bc250-emulators)**: BC-250 integrations and the patched BC-250 kernel package.
-- **dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-**: the fork this repo is based on (HelixSR integration, launcher, KytyPS5 Native BC-250 releases).
-- **[HelixSR](https://github.com/lonewolf0622/HelixSR)** and **[ZArchive](https://github.com/Exzap/ZArchive)**: upscaler and archive components used by the base project.
-- **Leonida mod menu**: by its own authors. Not included here.
+- [Kyty](https://github.com/InoriRus/Kyty) by InoriRus and contributors, the original emulator (MIT, see `LICENSES/Kyty-MIT.txt`)
+- [superkeka/KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native), the native PS5 project this line traces back to. Several fixes here were adapted from it.
+- [MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native) and [MastaG/bc250-emulators](https://github.com/MastaG/bc250-emulators), for the BC-250 integrations and the patched kernel package
+- dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-, the fork this repo is based on
+- [HelixSR](https://github.com/lonewolf0622/HelixSR) and [ZArchive](https://github.com/Exzap/ZArchive), used by the base project
+- The Leonida mod menu, by its own authors
 
-Licence: GPL v2 (`LICENSE`); Kyty's MIT notice is kept in `LICENSES/`. See `SOURCE-PROVENANCE.md` for the exact upstream revisions.
+Licensed under GPL v2 (`LICENSE`), with Kyty's MIT notice kept in `LICENSES/`. `SOURCE-PROVENANCE.md` lists the exact upstream revisions.
 
 ---
 

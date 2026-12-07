@@ -1,11 +1,8 @@
 name: Build KytyPS5-Native
 
 on:
+  # Manual only in this fork: pushes must not build or publish releases by themselves.
   workflow_dispatch:
-  push:
-    # main and master publish the stable release, dev the nightly prerelease.
-    branches: [ main, master, dev ]
-  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
