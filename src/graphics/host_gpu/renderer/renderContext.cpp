@@ -1,0 +1,286 @@
+#include "graphics/host_gpu/renderer/renderContext.h"
+
+#include "common/assert.h"
+#include "common/logging/log.h"
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/presentation/videoOut.h"
+#include "kernel/memory.h"
+#include "libs/errno.h"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace Libs::Graphics {
+
+RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
+    : m_graphics(graphics), m_render_executor(*this), m_command_scheduler(*this, graphics),
+      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
+      m_pipeline_cache(graphics, &m_image_heap, shader_store), m_sampler_cache(graphics),
+      m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
+      m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
+      m_image_heap(*this, m_page_manager), m_occlusion_queries(graphics, m_command_scheduler) {
+	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (graphics.ray_query_enabled) {
+		m_ray_tracing = std::make_unique<RayTracing>(*this);
+	}
+}
+
+RenderContext::~RenderContext() {
+	ShutdownGpu();
+	m_command_scheduler.Shutdown();
+}
+
+void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
+	EXIT_IF(m_gpu != nullptr);
+	m_video_out = video_out;
+	m_gpu       = std::make_unique<GuestGpu>(*this);
+}
+
+void RenderContext::ShutdownGpu() {
+	// The GPU object outlives the drain: a late EOP flip interrupt run there finds it no longer accepting work.
+	if (m_gpu != nullptr) {
+		m_gpu->Shutdown();
+	}
+	if (m_video_out != nullptr) {
+		if (m_command_scheduler.Active()) {
+			m_command_scheduler.Finish();
+		}
+		m_command_scheduler.DrainPriorityOperations();
+	}
+	m_gpu.reset();
+	m_video_out = nullptr;
+}
+
+GuestGpu& RenderContext::GetGpu() const {
+	EXIT_IF(m_gpu == nullptr);
+	return *m_gpu;
+}
+
+VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
+	EXIT_IF(m_video_out == nullptr);
+	return *m_video_out;
+}
+
+bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	// The host reports the faulting byte, not the instruction's access width. Both caches
+	// resolve its page; guessing a width can cross the end of a valid guest mapping.
+	constexpr uint64_t fault_size = 1;
+	if (!IsMapped(fault_vaddr, fault_size)) {
+		return false;
+	}
+	// The access retries once the image write-backs over its page land.
+	if (WaitWriteBacks(fault_vaddr, fault_size)) {
+		return true;
+	}
+	if (access == PageFaultAccess::Write) {
+		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
+		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+	} else {
+		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+	}
+	return true;
+}
+
+bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
+	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
+	if (tick == 0) {
+		return false;
+	}
+	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
+	if (GuestGpu::IsGpuThread()) {
+		m_command_scheduler.Wait(tick);
+	} else if (tick == m_command_scheduler.CurrentTick()) {
+		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+	}
+	m_command_scheduler.WaitPriorityOperations(tick);
+	return true;
+}
+
+bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size, bool discard_gpu_copies) {
+	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
+	// pages, and a later write-back would overwrite it.
+	(void)WaitWriteBacks(vaddr, size);
+	if (!IsMapped(vaddr, size)) {
+		return false;
+	}
+	if (discard_gpu_copies) {
+		m_buffer_cache.DiscardGpuCopies(vaddr, size);
+	} else {
+		m_buffer_cache.InvalidateMemory(vaddr, size);
+	}
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	m_image_heap.InvalidateMemory(vaddr, size);
+	return true;
+}
+
+uint32_t RenderContext::DownloadMemoryForDebug(uint64_t vaddr, uint64_t size) {
+	const auto queued = m_texture_cache.DownloadRegionForDebug(vaddr, size);
+	const auto tick   = m_command_scheduler.CurrentTick();
+	m_command_scheduler.Finish();
+	m_command_scheduler.WaitPriorityOperations(tick);
+	return queued;
+}
+
+bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	std::shared_lock lock(m_mapped_ranges_mutex);
+	return m_mapped_ranges.Contains(vaddr, size);
+}
+
+void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	std::lock_guard lock(m_mapped_ranges_mutex);
+	m_mapped_ranges.Add(vaddr, size);
+	// In Native GPU primary mode, host Vulkan PrepareBda() never runs to drain m_bda_sync.
+	if (!NativeGpu::PrimaryRendering()) {
+		m_buffer_cache.QueueBdaSync(vaddr, size);
+	}
+}
+
+void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	const std::pair<uint64_t, uint64_t> range {vaddr, size};
+	UnmapMemoryBatch(std::span(&range, 1));
+}
+
+void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) return;
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
+	}
+	// Superkeka's native AMM fast path: no renderer caches in this window.
+	static const bool unmap_sync = [] {
+		const char* v = std::getenv("KYTY_AMM_UNMAP_SYNC");
+		return v && v[0] == '1';
+	}();
+	if (!unmap_sync && NativeGpu::PrimaryRendering() &&
+	    std::all_of(ranges.begin(), ranges.end(), [](const auto& r) {
+		    return r.first >= LibKernel::Memory::kExtendedMemoryBase &&
+		           r.first + r.second <= LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
+	    })) {
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		for (const auto& [vaddr, size]: ranges) m_mapped_ranges.Subtract(vaddr, size);
+		return;
+	}
+	static const bool isolate = [] {
+		const char* v = std::getenv("KYTY_AMM_SKIP_PRESENT_DRAIN");
+		return v && v[0] == '1';
+	}();
+	const auto unmap = [this, ranges] {
+		for (const auto& [vaddr, size]: ranges) {
+			const bool active = m_command_scheduler.Active();
+			const bool registered = active && (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+			                                    m_texture_cache.IsRegionRegistered(vaddr, size));
+			const bool pending = active && m_command_scheduler.HasPendingPriorityOperations();
+			// MastaG: only classified host-presentation callbacks on native
+			// primary, uncached ranges may avoid draining. Unknown or memory
+			// callbacks retain the original lifetime barrier.
+			const bool drain = pending && (!isolate || !NativeGpu::PrimaryRendering() ||
+			                               registered || m_command_scheduler.HasPendingMemoryPriorityOperations());
+			if (registered || drain) {
+				const auto tick = m_command_scheduler.CurrentTick();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+			}
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+			m_texture_cache.UnmapMemory(vaddr, size);
+			m_image_heap.UnmapMemory(vaddr, size);
+			std::lock_guard lock(m_mapped_ranges_mutex);
+			m_mapped_ranges.Subtract(vaddr, size);
+		}
+	};
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		unmap();
+		return;
+	}
+	m_gpu->SendCommandSync(unmap);
+}
+
+void RenderContext::PrepareBda() {
+	[[maybe_unused]] static const bool logged = [] {
+		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
+		return true;
+	}();
+	std::shared_lock lock(m_mapped_ranges_mutex);
+	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
+	m_fault_process_pending = true;
+}
+
+void RenderContext::RunGarbageCollector() {
+	if (m_fault_process_pending) {
+		m_fault_process_pending = false;
+		m_buffer_cache.ProcessFaultBuffer();
+	}
+	m_image_heap.RunGarbageCollector();
+	m_texture_cache.ProcessDownloadImages();
+	m_texture_cache.RunGarbageCollector();
+	m_buffer_cache.RunGarbageCollector();
+	if (m_ray_tracing) {
+		m_ray_tracing->RunGarbageCollector();
+	}
+}
+
+void RenderContext::AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {
+	Common::LockGuard lock(m_interrupt_mutex);
+
+	auto it = std::find_if(
+	    m_interrupt_eqs.begin(), m_interrupt_eqs.end(),
+	    [eq, event_id](const auto& entry) { return entry.eq == eq && entry.event_id == event_id; });
+	if (it != m_interrupt_eqs.end()) {
+		return;
+	}
+
+	m_interrupt_eqs.push_back({eq, event_id});
+}
+
+void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {
+	Common::LockGuard lock(m_interrupt_mutex);
+
+	auto it = std::find_if(
+	    m_interrupt_eqs.begin(), m_interrupt_eqs.end(),
+	    [eq, event_id](const auto& entry) { return entry.eq == eq && entry.event_id == event_id; });
+	if (it == m_interrupt_eqs.end()) {
+		return;
+	}
+
+	m_interrupt_eqs.erase(it);
+}
+
+// Every guest end-of-pipe interrupt, from Kyty's command processor or the native tracker, passes the
+// PS5 kernel's dispatch here first. A context with bit 27 set belongs to the kernel: an EOP flip's
+// (sceVideoOutSubmitEopFlip) submits that flip, and any other kernel-internal one is not the title's
+// either. Only the rest reach the title's event queues.
+void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
+	if ((context_id & 0x08000000u) != 0) {
+		if (m_video_out != nullptr && m_gpu != nullptr) {
+			(void)m_video_out->EopFlip(context_id);
+		}
+		return;
+	}
+
+	std::vector<InterruptEqRegistration> registrations;
+	{
+		Common::LockGuard lock(m_interrupt_mutex);
+		for (const auto& registration: m_interrupt_eqs) {
+			if (registration.event_id == event_id) {
+				registrations.push_back(registration);
+			}
+		}
+	}
+
+	for (const auto& registration: registrations) {
+		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
+		    registration.eq, static_cast<uintptr_t>(registration.event_id),
+		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,
+		    reinterpret_cast<void*>(static_cast<uintptr_t>(context_id)));
+		if (result == LibKernel::KERNEL_ERROR_EBADF || result == LibKernel::KERNEL_ERROR_ENOENT) {
+			DeleteInterruptEq(registration.eq, registration.event_id);
+			continue;
+		}
+		EXIT_NOT_IMPLEMENTED(result != OK);
+	}
+}
+
+} // namespace Libs::Graphics
