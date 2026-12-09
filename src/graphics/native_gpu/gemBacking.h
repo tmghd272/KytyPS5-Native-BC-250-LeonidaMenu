@@ -42,6 +42,8 @@
 #include <linux/falloc.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -3684,6 +3686,37 @@ private:
 	// m_lock and has already cleared any overlapping external binding.
 	bool RegisterExternalUnlocked(uint64_t vaddr, uint64_t size, bool gpu_write,
 	                              std::vector<GpuMappingIndex::Range>& pending) {
+// mlock-external-v1 (MastaG 73ca6518): lock the range's pages (KYTY_NATIVE_GPU_MLOCK_EXTERNAL=0 turns it off) and keep khugepaged off them.
+{
+static const bool lock_on = [] {
+const char* v = std::getenv("KYTY_NATIVE_GPU_MLOCK_EXTERNAL");
+if (v != nullptr && v[0] == '0') {
+return false;
+}
+struct rlimit rl {};
+if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != rl.rlim_max) {
+rl.rlim_cur = rl.rlim_max;
+::setrlimit(RLIMIT_MEMLOCK, &rl);
+}
+std::fprintf(stderr, "GemBacking: external ranges are locked in memory (memlock limit %lld MiB)\n", rl.rlim_cur == RLIM_INFINITY ? -1ll : static_cast<long long>(rl.rlim_cur >> 20u));
+return true;
+}();
+if (lock_on) {
+static std::atomic<uint64_t> locked {0};
+static std::atomic<uint32_t> failed {0};
+::madvise(reinterpret_cast<void*>(vaddr), size, MADV_NOHUGEPAGE);
+if (::syscall(SYS_mlock2, vaddr, size, 1) != 0) {
+if (failed.fetch_add(1) < 8) {
+std::fprintf(stderr, "GemBacking: mlock of external 0x%llx (0x%llx) failed: %s\n", static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size), std::strerror(errno));
+}
+} else {
+const uint64_t before = locked.fetch_add(size);
+if ((before >> 26u) != ((before + size) >> 26u)) {
+std::fprintf(stderr, "GemBacking: %llu MiB of external ranges locked\n", static_cast<unsigned long long>((before + size) >> 20u));
+}
+}
+}
+}
 		if (m_kfd_userptr) {
 			// A KFD userptr buffer at its own guest VA: KFD keeps it valid (it stops its queues while the
 			// CPU pages change), so a KFD queue reaches it and a render-node CS need not list it.

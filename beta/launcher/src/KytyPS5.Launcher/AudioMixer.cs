@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 
 namespace KytyPS5;
 
-internal enum UiSound { Move, Confirm, Back, Previous, Next, Open, Close, Enable, Disable, Error, Launch }
+internal enum UiSound { Move, Confirm, Back, Previous, Next, Open, Close, Enable, Disable, Error, Launch, Dialog, Blocked }
 
 /// <summary>Buffered PCM reader with a short overlap at the loop seam; memory is bounded by two small buffers.</summary>
 internal sealed class PcmLoop : IDisposable
@@ -10,11 +10,13 @@ internal sealed class PcmLoop : IDisposable
     private readonly FileStream _file;
     private readonly byte[] _buffer = new byte[32768];
     private readonly float[] _head;
-    private readonly long _start;
+    private readonly long _start, _loopStart;
     private readonly int _overlap;
     private long _position;
     private int _offset, _count;
     public long Frames { get; }
+    /// <summary>True for a game's own menu music, which starts at full level and loops on its stored points.</summary>
+    public bool Seamless { get; }
     public long Position => _position;
     public PcmLoop(string path)
     {
@@ -22,18 +24,38 @@ internal sealed class PcmLoop : IDisposable
         try
         {
             if (_file.Length < 1920 || _file.Length % 4 != 0) throw new InvalidDataException("Invalid decoded stereo music.");
-            // Remove only silence at the outer edges, preserving pauses within the composition.
-            var first = FindEdge(false); var last = FindEdge(true);
-            _start = Math.Max(0, first - 240);
-            Frames = Math.Min(_file.Length / 4, last + 241) - _start;
-            if (Frames < 480) throw new InvalidDataException("The music file is silent or too short.");
-            _overlap = (int)Math.Min(57600, Frames / 4);
-            _head = new float[_overlap * 2]; _file.Position = _start * 4;
-            var bytes = new byte[_overlap * 4]; _file.ReadExactly(bytes);
-            for (var i = 0; i < _head.Length; i++) _head[i] = BinaryPrimitives.ReadInt16LittleEndian(bytes.AsSpan(i * 2)) / 32768f;
-            Seek(0);
+            if (ReadLoopPoints(path, _file.Length / 4) is { } loop)
+            {
+                // A game's own menu music carries its loop points: play from the start, then jump back, with nothing trimmed or blended.
+                _start = 0; Frames = loop.End; _loopStart = loop.Start; _overlap = 0; _head = []; Seamless = true;
+                Seek(0);
+            }
+            else
+            {
+                // Remove only silence at the outer edges, preserving pauses within the composition.
+                var first = FindEdge(false); var last = FindEdge(true);
+                _start = Math.Max(0, first - 240);
+                Frames = Math.Min(_file.Length / 4, last + 241) - _start;
+                if (Frames < 480) throw new InvalidDataException("The music file is silent or too short.");
+                _overlap = (int)Math.Min(57600, Frames / 4); _loopStart = _overlap;
+                _head = new float[_overlap * 2]; _file.Position = _start * 4;
+                var bytes = new byte[_overlap * 4]; _file.ReadExactly(bytes);
+                for (var i = 0; i < _head.Length; i++) _head[i] = BinaryPrimitives.ReadInt16LittleEndian(bytes.AsSpan(i * 2)) / 32768f;
+                Seek(0);
+            }
         }
         catch { _file.Dispose(); throw; }
+    }
+    private static (long Start, long End)? ReadLoopPoints(string path, long fileFrames)
+    {
+        try
+        {
+            var text = File.ReadAllText(path + ".loop").Split(' ');
+            if (text.Length == 2 && long.TryParse(text[0], out var start) && long.TryParse(text[1], out var end) &&
+                start >= 0 && end > start && end <= fileFrames && end - start >= 480) return (start, end);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return null;
     }
     private long FindEdge(bool reverse)
     {
@@ -59,7 +81,7 @@ internal sealed class PcmLoop : IDisposable
     }
     public void ReadFrame(out float left, out float right)
     {
-        if (_position >= Frames) Seek(_overlap);
+        if (_position >= Frames) Seek(_loopStart);
         if (_offset >= _count)
         {
             _count = (int)Math.Min(_buffer.Length, (Frames - _position) * 4);
@@ -87,7 +109,7 @@ internal sealed class AudioMixer : IDisposable
     {
         public PcmLoop Source = source;
         public float Gain, Target, Step;
-        public int Remaining;
+        public int Remaining, Delay;
         public void Fade(float target, int frames) { Target = target; Remaining = frames; Step = (target - Gain) / Math.Max(1, frames); }
     }
     private sealed class Effect(float[] samples) { public float[] Samples = samples; public int Position; }
@@ -105,13 +127,28 @@ internal sealed class AudioMixer : IDisposable
         _masterStep = (target - _master) / Math.Max(1, _masterRemaining);
         if (_masterRemaining == 0) _master = target;
     }
-    public void ChangeMusic(PcmLoop source)
+    public void ChangeMusic(PcmLoop source, bool sequential = false)
     {
         // A quick succession of choices remains bounded and never restarts an identical active track.
         while (_music.Count >= 3) { _music[0].Source.Dispose(); _music.RemoveAt(0); }
-        foreach (var voice in _music) voice.Fade(0, 48000);
-        var next = new MusicVoice(source); next.Fade(1, 48000); _music.Add(next);
+        var delay = 0;
+        if (sequential)
+        {
+            // Console behaviour: the old music fades out completely, and only then does the next one start. A track that never got to play is dropped.
+            for (var n = _music.Count - 1; n >= 0; n--) if (_music[n].Delay > 0) { _music[n].Source.Dispose(); _music.RemoveAt(n); }
+            foreach (var voice in _music)
+            {
+                if (voice.Target > 0) voice.Fade(0, FadeOutFrames);
+                delay = Math.Max(delay, voice.Remaining);
+            }
+        }
+        else foreach (var voice in _music) voice.Fade(0, source.Seamless ? 4800 : 48000);
+        var next = new MusicVoice(source) { Delay = delay };
+        if (source.Seamless) { next.Gain = 1; next.Target = 1; } // designed to start at once: no fade-in
+        else next.Fade(1, 48000);
+        _music.Add(next);
     }
+    public const int FadeOutFrames = 24000; // 500 ms at 48 kHz
     public void StopMusic(int milliseconds = 250) { foreach (var voice in _music) voice.Fade(0, milliseconds * 48); }
     public void EffectSound(float[] sound)
     {
@@ -129,6 +166,7 @@ internal sealed class AudioMixer : IDisposable
             for (var n = _music.Count - 1; n >= 0; n--)
             {
                 var voice = _music[n];
+                if (voice.Delay > 0) { voice.Delay--; continue; } // waits silently until the previous music has faded out
                 if (voice.Remaining > 0) { voice.Gain += voice.Step; if (--voice.Remaining == 0) voice.Gain = voice.Target; }
                 if (voice.Gain <= 0 && voice.Target <= 0) { voice.Source.Dispose(); _music.RemoveAt(n); continue; }
                 voice.Source.ReadFrame(out var l, out var r);

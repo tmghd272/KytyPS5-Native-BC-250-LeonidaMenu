@@ -34,6 +34,7 @@ struct MenuState {
 	Page page     = Page::Closed;
 	int  selected = 0;
 	int  gfx_cat  = 0; // 0 = All categories, 1..N = specific game category
+	bool editing  = false; // A pressed on a value row: Left/Right now change it, B or A finishes
 };
 
 std::mutex            g_mutex;
@@ -174,7 +175,7 @@ void Activate(const MenuState& state) {
 		switch (state.selected) {
 			case ItemResume: SetState({}); break;
 			case ItemMonitoring: StepMonitoring(1); break;
-			case ItemExit: SetState({Page::ConfirmExit, ConfirmExitGame, 0}); break;
+			case ItemExit: SetState({Page::ConfirmExit, ConfirmCancel, 0}); break; // starts on Cancel: a double tap of A must not quit
 			default: break;
 		}
 		return;
@@ -257,6 +258,9 @@ constexpr std::array<const char*, 4> kTabNames = {"Menu", "Graphics", "Upscaling
 // LB / RB (Page Up / Page Down): the next tab to the left or right.
 bool SwitchTab(int direction) {
 	const MenuState state = GetState();
+	if (state.editing) {
+		return true; // locked while a value is being changed: finish with A (keep) or B (undo) first
+	}
 	const auto      it    = std::find(kTabPages.begin(), kTabPages.end(), state.page);
 	if (it == kTabPages.end()) {
 		return state.page != Page::Closed; // the exit question has no tabs
@@ -272,11 +276,133 @@ bool SwitchTab(int direction) {
 	return true;
 }
 
+// What a row held before an edit began, so B can put it back. Window thread only.
+struct EditBackup {
+	std::string                   id;
+	bool                          has_override = false;
+	double                        value        = 0.0;
+	int                           gfx_cat      = 0;
+	int                           monitoring   = 0;
+	NativeUpscaler::UpscalerKind  upscaler     = NativeUpscaler::UpscalerKind::Game;
+	NativeUpscaler::FrameGenMode  frame_gen    = NativeUpscaler::FrameGenMode::Off;
+};
+EditBackup g_backup;
+
+void BeginEdit(const MenuState& state) {
+	g_backup         = {};
+	g_backup.gfx_cat = state.gfx_cat;
+	if (state.page == Page::Main) {
+		g_backup.monitoring = PerformanceOverlayMode();
+	} else if (state.page == Page::Upscaling) {
+		g_backup.upscaler  = NativeUpscaler::CurrentSettings().upscaler;
+		g_backup.frame_gen = NativeUpscaler::FrameGen();
+	} else if (state.page == Page::Graphics) {
+		const auto snap     = Loader::GraphicsSettings::Snapshot();
+		const auto filtered = FilteredGraphicsIndices(snap, state.gfx_cat);
+		if (state.selected >= 1 && state.selected <= static_cast<int>(filtered.size())) {
+			const auto& st       = snap.settings[filtered[static_cast<size_t>(state.selected - 1)]];
+			g_backup.id          = st.id;
+			g_backup.has_override = st.staged_has_override;
+			g_backup.value       = st.staged_value;
+		}
+	}
+}
+
+// B while editing: the row goes back to what it was when A picked it.
+void CancelEdit(MenuState& state) {
+	if (state.page == Page::Main) {
+		SetPerformanceOverlayMode(g_backup.monitoring);
+	} else if (state.page == Page::Upscaling) {
+		auto s     = NativeUpscaler::CurrentSettings();
+		s.upscaler = g_backup.upscaler;
+		NativeUpscaler::ApplySettings(s);
+		NativeUpscaler::SetFrameGen(g_backup.frame_gen);
+		SaveMenuChoice();
+	} else if (state.page == Page::Graphics) {
+		state.gfx_cat = g_backup.gfx_cat;
+		if (!g_backup.id.empty()) {
+			Loader::GraphicsSettings::RestoreStaged(g_backup.id, g_backup.has_override, g_backup.value);
+		}
+	}
+	g_revision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// Used before the menu closes: an edit that was not finished is undone, never left half-applied.
+void AbandonEdit() {
+	MenuState state = GetState();
+	if (state.editing) {
+		CancelEdit(state);
+		state.editing = false;
+		SetState(state);
+	}
+}
+
+// Controller shortcuts on the Graphics tab: X applies the staged changes, Y saves them for this game.
+// Ignored while a value is being edited, and on every other tab.
+bool Shortcut(bool save) {
+	const MenuState state = GetState();
+	if (state.page == Page::Closed) {
+		return false;
+	}
+	if (state.page == Page::Graphics && !state.editing) {
+		const auto snap = Loader::GraphicsSettings::Snapshot();
+		if (snap.supported) {
+			std::string msg;
+			if (save) Loader::GraphicsSettings::SaveCustomConfig(&msg);
+			else Loader::GraphicsSettings::ApplyStaged(&msg);
+			g_revision.fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+	return true;
+}
+
+// Rows whose value Left/Right changes. A selects such a row first; only then do the arrows act on it.
+bool RowAdjustable(const MenuState& state) {
+	if (state.page == Page::Main) {
+		return state.selected == ItemMonitoring;
+	}
+	if (state.page == Page::Upscaling) {
+		return NativeUpscaler::TitleSupported() && (state.selected == UpItemUpscaler || state.selected == UpItemFrameGen);
+	}
+	if (state.page == Page::Graphics) {
+		const auto snap = Loader::GraphicsSettings::Snapshot();
+		if (!snap.supported) {
+			return false;
+		}
+		const int n_set = static_cast<int>(FilteredGraphicsIndices(snap, state.gfx_cat).size());
+		return state.selected >= 0 && state.selected <= n_set; // category row and the settings, not the action rows
+	}
+	return false;
+}
+
 // Navigation shared by the gamepad and the keyboard. True when the menu took the input.
 bool Navigate(int up_down, int left_right, bool accept, bool back) {
 	MenuState state = GetState();
 	if (state.page == Page::Closed) {
 		return false;
+	}
+	if (state.editing && accept) { // A: keep the new value
+		state.editing = false;
+		SetState(state);
+		return true;
+	}
+	if (state.editing && back) { // B: undo, back to the value from before the edit
+		CancelEdit(state);
+		state.editing = false;
+		SetState(state);
+		return true;
+	}
+	if (!state.editing && up_down == 0 && left_right == 0 && accept && RowAdjustable(state)) {
+		BeginEdit(state);
+		state.editing = true; // first A: pick the row; nothing changes until Left/Right
+		SetState(state);
+		return true;
+	}
+	if (!state.editing && left_right != 0) {
+		return true; // arrows do nothing until A has picked a value
+	}
+	if (state.editing && up_down != 0) {
+		return true; // locked on the value while it is being changed
 	}
 	if (up_down != 0) {
 		const int count = ItemCount(state);
@@ -326,6 +452,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 		const bool combination = (button == SDL_GAMEPAD_BUTTON_BACK && g_start_down) ||
 		                         (button == SDL_GAMEPAD_BUTTON_START && g_back_down);
 		if (combination) { // Guide/PS stays with Steam and the OS
+			AbandonEdit();
 			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
 			return true;
 		}
@@ -338,6 +465,8 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 			case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return SwitchTab(1);
 			case SDL_GAMEPAD_BUTTON_SOUTH: return Navigate(0, 0, true, false);
 			case SDL_GAMEPAD_BUTTON_EAST: return Navigate(0, 0, false, true);
+			case SDL_GAMEPAD_BUTTON_WEST: return Shortcut(false);
+			case SDL_GAMEPAD_BUTTON_NORTH: return Shortcut(true);
 			default: return GameMenuOpen();
 		}
 	}
@@ -357,11 +486,16 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F10) {
 		if (!event.key.repeat) {
+			AbandonEdit();
 			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
 		}
 		return true;
 	}
 	if (event.type == SDL_EVENT_KEY_DOWN && GameMenuOpen()) {
+		// A held key repeats at a steady, slower pace, so a press never skips past an entry.
+		static Uint64 last_key = 0;
+		if (const Uint64 now = SDL_GetTicks(); event.key.repeat && now - last_key < 170) return true;
+		else last_key = now;
 		switch (event.key.key) {
 			case SDLK_UP: return Navigate(-1, 0, false, false);
 			case SDLK_DOWN: return Navigate(1, 0, false, false);
@@ -387,6 +521,120 @@ uint64_t GameMenuRevision() noexcept {
 	return g_revision.load(std::memory_order_acquire);
 }
 
+namespace {
+
+// The pad that is connected decides how the prompts are drawn: PlayStation symbols, Xbox letters in colour or Nintendo letters.
+enum class PadStyle : uint8_t { Xbox, PlayStation, Nintendo };
+struct PadNames {
+	PadStyle    style = PadStyle::Xbox;
+	const char* lb    = "LB";
+	const char* rb    = "RB";
+	const char* close = "Start + Back";
+};
+
+// Re-checked about once a second, so plugging in another pad changes the prompts.
+PadNames CurrentPadNames() {
+	static PadNames names;
+	static Uint64   checked = 0;
+	if (const Uint64 now = SDL_GetTicks(); now - checked > 1000) {
+		checked = now;
+		int count = 0;
+		if (SDL_JoystickID* ids = SDL_GetGamepads(&count); ids != nullptr) {
+			if (count > 0) {
+				switch (SDL_GetGamepadTypeForID(ids[0])) {
+					case SDL_GAMEPAD_TYPE_PS3:  names = {PadStyle::PlayStation, "L1", "R1", "Start + Select"}; break;
+					case SDL_GAMEPAD_TYPE_PS4:  names = {PadStyle::PlayStation, "L1", "R1", "Options + Share"}; break;
+					case SDL_GAMEPAD_TYPE_PS5:  names = {PadStyle::PlayStation, "L1", "R1", "Options + Create"}; break;
+					case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+					case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+					case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+					case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+						names = {PadStyle::Nintendo, "L", "R", "+ and -"}; break;
+					default: names = {PadStyle::Xbox, "LB", "RB", "Start + Back"}; break;
+				}
+			}
+			SDL_free(ids);
+		}
+	}
+	return names;
+}
+
+enum class HintKind : uint8_t { Accept, Back, Apply, Save, Tabs, Close, Adjust }; // the first four are the face buttons, in this order
+
+float HintPillWidth(const char* text, float h, float scale) {
+	return ImGui::CalcTextSize(text).x + 18.0f * scale + (h > 0.0f ? 0.0f : 0.0f);
+}
+
+void DrawPill(ImDrawList* draw, ImVec2 p, float w, float h, const char* text, float scale) {
+	const ImU32 grey = IM_COL32(205, 208, 215, 255);
+	draw->AddRect(p, {p.x + w, p.y + h}, grey, h * 0.5f, 0, std::max(1.0f, 1.5f * scale));
+	const ImVec2 ts = ImGui::CalcTextSize(text);
+	draw->AddText({p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f}, grey, text);
+}
+
+float HintGlyphWidth(HintKind kind, const PadNames& pad, float h, float scale) {
+	switch (kind) {
+		case HintKind::Tabs:   return HintPillWidth(pad.lb, h, scale) + 4.0f * scale + HintPillWidth(pad.rb, h, scale);
+		case HintKind::Close:  return HintPillWidth(pad.close, h, scale);
+		case HintKind::Adjust: return h * 1.2f;
+		default:               return h;
+	}
+}
+
+// Draws one button prompt with its top-left corner at p and the given height.
+void DrawHintGlyph(ImDrawList* draw, ImVec2 p, HintKind kind, const PadNames& pad, float h, float scale) {
+	const ImU32 grey = IM_COL32(205, 208, 215, 255);
+	const float t    = std::max(1.0f, 1.6f * scale);
+	if (kind == HintKind::Tabs) {
+		const float lw = HintPillWidth(pad.lb, h, scale);
+		DrawPill(draw, p, lw, h, pad.lb, scale);
+		DrawPill(draw, {p.x + lw + 4.0f * scale, p.y}, HintPillWidth(pad.rb, h, scale), h, pad.rb, scale);
+		return;
+	}
+	if (kind == HintKind::Close) {
+		DrawPill(draw, p, HintPillWidth(pad.close, h, scale), h, pad.close, scale);
+		return;
+	}
+	if (kind == HintKind::Adjust) { // a D-pad cross with its left and right arms lit
+		const ImVec2 c {p.x + h * 0.6f, p.y + h * 0.5f};
+		const float  s = h * 0.46f;
+		const float  a = s * 0.62f;
+		draw->AddRectFilled({c.x - a * 0.5f, c.y - s}, {c.x + a * 0.5f, c.y + s}, IM_COL32(110, 114, 122, 255), 2.0f * scale);
+		draw->AddRectFilled({c.x - s * 1.15f, c.y - a * 0.5f}, {c.x + s * 1.15f, c.y + a * 0.5f}, grey, 2.0f * scale);
+		return;
+	}
+	const ImVec2 c {p.x + h * 0.5f, p.y + h * 0.5f};
+	const float  r = h * 0.5f;
+	const int    index = static_cast<int>(kind); // Accept, Back, Apply, Save
+	if (pad.style == PadStyle::PlayStation) {
+		draw->AddCircle(c, r, grey, 0, t);
+		const float k = r * 0.42f;
+		switch (kind) {
+			case HintKind::Accept:
+				draw->AddLine({c.x - k, c.y - k}, {c.x + k, c.y + k}, grey, t);
+				draw->AddLine({c.x + k, c.y - k}, {c.x - k, c.y + k}, grey, t);
+				break;
+			case HintKind::Back:  draw->AddCircle(c, k * 1.15f, grey, 0, t); break;
+			case HintKind::Apply: draw->AddRect({c.x - k, c.y - k}, {c.x + k, c.y + k}, grey, 0.0f, 0, t); break;
+			default:
+				draw->AddTriangle({c.x, c.y - k * 1.2f}, {c.x + k * 1.15f, c.y + k * 0.85f}, {c.x - k * 1.15f, c.y + k * 0.85f}, grey, t);
+				break;
+		}
+		return;
+	}
+	static const char* const kXbox[]   = {"A", "B", "X", "Y"};
+	static const char* const kSwitch[] = {"B", "A", "Y", "X"};
+	static const ImU32       kColors[] = {IM_COL32(124, 199, 77, 255), IM_COL32(229, 83, 61, 255), IM_COL32(74, 144, 226, 255), IM_COL32(242, 184, 36, 255)};
+	const bool  xbox   = pad.style == PadStyle::Xbox;
+	const char* letter = (xbox ? kXbox : kSwitch)[index];
+	const ImU32 col    = xbox ? kColors[index] : grey;
+	draw->AddCircle(c, r, col, 0, t);
+	const ImVec2 ts = ImGui::CalcTextSize(letter);
+	draw->AddText({c.x - ts.x * 0.5f, c.y - ts.y * 0.5f}, col, letter);
+}
+
+} // namespace
+
 void DrawGameMenu(vk::Extent2D extent) {
 	const MenuState state = GetState();
 	if (state.page == Page::Closed) {
@@ -396,24 +644,27 @@ void DrawGameMenu(vk::Extent2D extent) {
 	const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
 	// No full-screen dark backdrop so the live game remains clearly visible while adjusting settings.
 	// menu-centered-v1
-	ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
-    constexpr const char* hint = "Cross: select   Circle: back   LB/RB: tabs   Start+Select: close";
+	// The tab bar stays where it is when the page changes: tab pages hang from the same height, only the exit question is centred.
+	if (state.page == Page::ConfirmExit) ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+	else ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.06f}, ImGuiCond_Always, {0.5f, 0.0f});
+	const PadNames pad = CurrentPadNames();
+    constexpr const char* hint = "A  select     B  back     LB/RB  tabs     Start + Back  close";
     ImGui::PushFont(nullptr, 17.0f * scale);
-    const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale;
+    const float hint_width = ImGui::CalcTextSize(hint).x + 2.0f * 24.0f * scale + 80.0f * scale;
     ImGui::PopFont();
     const float desired_w = (state.page == Page::ConfirmExit ? 500.0f : (state.page == Page::Graphics || state.page == Page::Cheats) ? 760.0f : 640.0f) * scale;
     ImGui::SetNextWindowSize(
         {std::max(std::min(std::max(desired_w, hint_width), display.x - 56.0f * scale), 1.0f), 0.0f},
         ImGuiCond_Always);
-    if (state.page != Page::ConfirmExit) {
+    if (state.page == Page::Graphics || state.page == Page::Cheats) { // the long lists; the other pages are as tall as their content
         ImGui::SetNextWindowSizeConstraints({0.0f, display.y * 0.58f}, {FLT_MAX, FLT_MAX});
     }
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.08f, 0.12f, 0.86f));
-	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.45f, 0.62f, 0.85f, 0.45f));
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.050f, 0.055f, 0.065f, 0.92f));
+	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f * scale);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {24.0f * scale, 22.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 12.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * scale);
 	ImGui::PushFont(nullptr, 22.0f * scale);
 	constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
 	                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
@@ -421,7 +672,9 @@ void DrawGameMenu(vk::Extent2D extent) {
 	ImGui::Begin("##KytyGameMenu", nullptr, flags);
 	ImGui::TextUnformatted("KytyPS5-Native");
 	ImGui::SameLine();
-	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "native PS5 GPU path" : "Vulkan path");
+	ImGui::PushFont(nullptr, 16.0f * scale);
+	ImGui::TextDisabled("%s", NativeGpu::PrimaryRendering() ? "native GPU" : "Vulkan");
+	ImGui::PopFont();
 	ImGui::Separator();
 	if (state.page != Page::ConfirmExit) {
 		ImGui::PushFont(nullptr, 18.0f * scale);
@@ -435,18 +688,24 @@ void DrawGameMenu(vk::Extent2D extent) {
             const ImVec2 size = ImGui::CalcTextSize(text);
             draw->AddText({x + (w - size.x) * 0.5f, start.y + (bar_h - size.y) * 0.5f}, color, text);
 		};
-		centered("LB", start.x, key_w, IM_COL32(150, 160, 180, 255));
-		centered("RB", start.x + width - key_w, key_w, IM_COL32(150, 160, 180, 255));
+		auto chip = [&](const char* text, float x) {
+			const ImVec2 size = ImGui::CalcTextSize(text);
+			const float  cw   = size.x + 14.0f * scale;
+			const float  cx   = x + (key_w - cw) * 0.5f;
+			draw->AddRect({cx, start.y + 4.0f * scale}, {cx + cw, start.y + bar_h - 4.0f * scale},
+			              IM_COL32(255, 255, 255, 70), 4.0f * scale, 0, 1.0f * scale);
+			draw->AddText({cx + 7.0f * scale, start.y + (bar_h - size.y) * 0.5f}, IM_COL32(160, 165, 175, 255), text);
+		};
+		chip(pad.lb, start.x);
+		chip(pad.rb, start.x + width - key_w);
 		for (size_t i = 0; i < kTabPages.size(); ++i) {
 			const float x      = start.x + key_w + cell * static_cast<float>(i);
 			const bool  active = kTabPages[i] == state.page;
 			if (active) {
-				draw->AddRectFilled({x + 3.0f * scale, start.y}, {x + cell - 3.0f * scale, start.y + bar_h},
-				                    IM_COL32(120, 185, 255, 60), 6.0f * scale);
-				draw->AddRectFilled({x + 3.0f * scale, start.y + bar_h - 3.0f * scale},
-				                    {x + cell - 3.0f * scale, start.y + bar_h}, IM_COL32(120, 185, 255, 230), 2.0f * scale);
+				draw->AddRectFilled({x + 10.0f * scale, start.y + bar_h - 2.0f * scale},
+				                    {x + cell - 10.0f * scale, start.y + bar_h}, IM_COL32(255, 176, 64, 255));
 			}
-			centered(kTabNames[i], x, cell, active ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 180, 200, 255));
+			centered(kTabNames[i], x, cell, active ? IM_COL32(255, 255, 255, 255) : IM_COL32(140, 146, 158, 255));
 		}
 		ImGui::Dummy({width, bar_h});
 		ImGui::PopFont();
@@ -458,13 +717,37 @@ void DrawGameMenu(vk::Extent2D extent) {
         const float  width  = ImGui::GetContentRegionAvail().x;
         if (selected) {
             ImGui::GetWindowDrawList()->AddRectFilled(start, {start.x + width, start.y + row_height},
-                                                      IM_COL32(255, 255, 255, 40), 6.0f * scale);
+                                                      state.editing ? IM_COL32(255, 176, 64, 46) : IM_COL32(255, 255, 255, 22), 3.0f * scale);
+            ImGui::GetWindowDrawList()->AddRectFilled(start, {start.x + 3.0f * scale, start.y + row_height},
+                                                      IM_COL32(255, 176, 64, 255));
+        }
+        // Split the value string into the plain value, an apply-mode badge and a "changed" flag.
+        std::string core = value ? value : "";
+        std::string badge;
+        bool        changed = false;
+        if (value) {
+            for (const char* tag : {"  RESTART*", "  RESTART", "  RELOAD", "  LIVE", "  !"}) {
+                const std::string t(tag);
+                if (core.size() >= t.size() && core.compare(core.size() - t.size(), t.size(), t) == 0) {
+                    badge = t.substr(2);
+                    core.resize(core.size() - t.size());
+                    break;
+                }
+            }
+            if (core.size() >= 4 && core.compare(0, 2, "< ") == 0 && core.compare(core.size() - 2, 2, " >") == 0) {
+                core = core.substr(2, core.size() - 4);
+                if (!core.empty() && core.back() == '*') { core.pop_back(); changed = true; }
+                if (selected && state.editing) core = "<  " + core + "  >";
+            }
+            if (badge == "!") badge = "GAME";
+            if (badge == "RESTART*") badge = "RESTART";
         }
         // Independent, clipped columns prevent long names and values from painting over
         // each other. Fit text down to a readable floor, then ellipsize at UTF-8 boundaries.
         const float pad = 12.0f * scale;
         const float gap = 12.0f * scale;
-        const float inner = std::max(1.0f, width - 2.0f * pad);
+        const float badge_w = badge.empty() ? 0.0f : 78.0f * scale;
+        const float inner = std::max(1.0f, width - 2.0f * pad - badge_w);
         const float left_w = value ? std::max(1.0f, (inner - gap) * 0.52f) : inner;
         const float right_w = std::max(1.0f, inner - left_w - gap);
         auto draw_cell = [&](const char* text, float x, float cell_w, bool right, ImU32 color) {
@@ -491,14 +774,39 @@ void DrawGameMenu(vk::Extent2D extent) {
             draw->PopClipRect();
             ImGui::PopFont();
         };
-        draw_cell(label, start.x + pad, left_w, false, IM_COL32(240, 240, 245, 255));
-        if (value) draw_cell(value, start.x + pad + left_w + gap, right_w, true, IM_COL32(170, 200, 255, 255));
+        draw_cell(label, start.x + pad, left_w, false, selected ? IM_COL32(255, 255, 255, 255) : IM_COL32(205, 208, 215, 255));
+        if (value) draw_cell(core.c_str(), start.x + pad + left_w + gap, right_w, true,
+                             selected ? IM_COL32(255, 200, 110, 255) : IM_COL32(150, 156, 168, 255));
+        if (changed)
+            ImGui::GetWindowDrawList()->AddCircleFilled({start.x + 11.0f * scale, start.y + row_height * 0.5f},
+                                                        3.0f * scale, IM_COL32(255, 176, 64, 255));
+        if (!badge.empty()) {
+            ImGui::PushFont(nullptr, 12.0f * scale);
+            const ImVec2 bs = ImGui::CalcTextSize(badge.c_str());
+            const float  bx = start.x + width - pad - bs.x - 8.0f * scale;
+            const float  by = start.y + (row_height - bs.y) * 0.5f;
+            const bool   warn = badge == "RESTART" || badge == "GAME";
+            const ImU32  col  = warn ? IM_COL32(255, 176, 64, 230) : IM_COL32(130, 200, 150, 220);
+            ImGui::GetWindowDrawList()->AddRect({bx - 5.0f * scale, by - 2.0f * scale}, {bx + bs.x + 5.0f * scale, by + bs.y + 2.0f * scale},
+                                                col, 3.0f * scale, 0, 1.0f * scale);
+            ImGui::GetWindowDrawList()->AddText({bx, by}, col, badge.c_str());
+            ImGui::PopFont();
+        }
         ImGui::Dummy({width, row_height});
 	};
 	if (state.page == Page::Main) {
-		row(ItemResume, "Resume", nullptr);
-		row(ItemMonitoring, "Monitoring", MonitoringLabel(PerformanceOverlayMode()));
-		row(ItemExit, "Exit game", nullptr);
+		row(ItemResume, "Resume Game", nullptr);
+		row(ItemMonitoring, "Performance Overlay", MonitoringLabel(PerformanceOverlayMode()));
+		row(ItemExit, "Exit Game", nullptr);
+		ImGui::Separator();
+		ImGui::PushFont(nullptr, 16.0f * scale);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ImGui::TextWrapped("%s", state.selected == ItemResume ? "Close this menu and go back to the game."
+		                         : state.selected == ItemMonitoring ? (state.editing ? "Left / Right chooses what the overlay shows."
+		                                                                             : "Show the frame rate and system details over the game.")
+		                                                            : "Leave the game and return to the launcher.");
+		ImGui::PopStyleColor();
+		ImGui::PopFont();
     } else if (state.page == Page::Graphics) {
         using namespace Loader::GraphicsSettings;
         const auto snap = Snapshot();
@@ -516,7 +824,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (snap.any_pending_restart) {
                 ImGui::PushFont(nullptr, 16.0f * scale);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.72f, 0.28f, 1.0f));
-                ImGui::TextWrapped("PENDING RESTART: Save & restart the game for startup-only graphics changes to take effect.");
+                ImGui::TextWrapped("Restart needed: some of these changes only take effect after the game restarts.");
                 ImGui::PopStyleColor();
                 ImGui::PopFont();
             }
@@ -528,7 +836,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             ImGui::PushFont(nullptr, 18.0f * scale);
             const float spacing = 4.0f * scale;
             const float fixed   = 450.0f * scale;
-            const int   fit     = std::max(4, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
+            const int   fit     = std::max(4, static_cast<int>((display.y * 0.86f - fixed) / (row_height + spacing)));
             const int   shown   = std::min(total, fit);
             static int  gfx_first = 0;
             if (state.selected < gfx_first) gfx_first = state.selected;
@@ -536,7 +844,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             gfx_first = std::clamp(gfx_first, 0, std::max(0, total - shown));
 
             ImGui::PushFont(nullptr, 15.0f * scale);
-            if (gfx_first > 0) ImGui::TextDisabled("^ %d more above", gfx_first);
+            if (gfx_first > 0) ImGui::TextDisabled("%d more above", gfx_first);
             ImGui::PopFont();
 
             const float list_top = ImGui::GetCursorScreenPos().y;
@@ -566,10 +874,10 @@ void DrawGameMenu(vk::Extent2D extent) {
                 } else {
                     const int act = idx - (1 + n_set);
                     switch (act) {
-                        case 0: row(idx, "Apply Changes", snap.has_staged_changes ? "PENDING" : "Up to date"); break;
-                        case 1: row(idx, "Save Custom Configuration", "Shared w/ Launcher"); break;
-                        case 2: row(idx, "Restore Defaults", snap.any_overrides ? "Restore Originals" : "Original Defaults"); break;
-                        case 3: row(idx, "Recover Last Known Working", snap.has_last_working ? "Available" : "None yet"); break;
+                        case 0: row(idx, "Apply Changes", snap.has_staged_changes ? "Pending" : "Up to date"); break;
+                        case 1: row(idx, "Save for this game", "Launcher uses it too"); break;
+                        case 2: row(idx, "Reset to defaults", snap.any_overrides ? "Modified" : "Already default"); break;
+                        case 3: row(idx, "Restore last working setup", snap.has_last_working ? "Available" : "None yet"); break;
                         default: row(idx, "Back", nullptr); break;
                     }
                 }
@@ -585,7 +893,7 @@ void DrawGameMenu(vk::Extent2D extent) {
                 draw->AddRectFilled({x - 3.0f * scale, y}, {x + 3.0f * scale, y + thumb}, IM_COL32(170, 200, 255, 200), 3.0f * scale);
             }
             ImGui::PushFont(nullptr, 15.0f * scale);
-            if (gfx_first + shown < total) ImGui::TextDisabled("v %d more below", total - gfx_first - shown);
+            if (gfx_first + shown < total) ImGui::TextDisabled("%d more below", total - gfx_first - shown);
             ImGui::PopFont();
             ImGui::PopFont();
             ImGui::PopStyleVar();
@@ -594,33 +902,40 @@ void DrawGameMenu(vk::Extent2D extent) {
             if (state.selected >= 1 && state.selected <= n_set) {
                 const auto& st = snap.settings[filtered[static_cast<size_t>(state.selected - 1)]];
                 ImGui::TextWrapped("%s", st.label.c_str());
-                std::string detail = "Selected: " + st.formatted_staged;
-                if (st.original_known) detail += "  |  Original: " + st.formatted_original + " (Default)";
-                if (st.effective_known) detail += "  |  Effective: " + st.formatted_effective;
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.88f, 1.0f, 1.0f));
+                std::string detail = "Now: " + st.formatted_staged;
+                if (st.original_known && st.formatted_original != st.formatted_staged) detail += "     Default: " + st.formatted_original;
+                if (st.effective_known && st.formatted_effective != st.formatted_staged) detail += "     In game: " + st.formatted_effective;
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.43f, 1.0f));
                 ImGui::TextWrapped("%s", detail.c_str());
                 ImGui::PopStyleColor();
-                ImGui::TextWrapped("%s", st.description.c_str());
+                {
+                    // Descriptions carry "(0x...)" patch addresses meant for debugging, not for players.
+                    std::string desc = st.description;
+                    for (size_t at = desc.find("(0x"); at != std::string::npos; at = desc.find("(0x")) {
+                        const size_t end = desc.find(')', at);
+                        if (end == std::string::npos) break;
+                        desc.erase(at > 0 && desc[at - 1] == ' ' ? at - 1 : at, end - (at > 0 && desc[at - 1] == ' ' ? at - 1 : at) + 1);
+                    }
+                    ImGui::TextWrapped("%s", desc.c_str());
+                }
                 // Display full options with (Default) appended to the verified original option,
                 // or a visual slider bar with a labeled original tick for sliders.
                 if (st.kind == ControlKind::Toggle || st.kind == ControlKind::Selector) {
-                    std::string opts = "Options: ";
+                    std::string opts;
                     const int n_opt = st.kind == ControlKind::Toggle ? 2 : static_cast<int>(st.choices.size());
                     const int cur_i = st.staged_has_override ? static_cast<int>(std::llround(st.staged_value))
                                     : st.original_known      ? static_cast<int>(std::llround(st.original_value))
                                     : st.effective_known     ? static_cast<int>(std::llround(st.effective_value))
                                                              : -1;
-                    const int def_i = st.original_known ? static_cast<int>(std::llround(st.original_value)) : -1;
                     for (int oi = 0; oi < n_opt; ++oi) {
-                        if (oi > 0) opts += "  |  ";
+                        if (oi > 0) opts += "    ";
                         std::string name = st.kind == ControlKind::Toggle
                                                ? (oi == 0 ? "Off" : "On")
                                                : st.choices[static_cast<size_t>(oi)];
-                        if (oi == def_i) name += " (Default)";
                         if (oi == cur_i) opts += "[" + name + "]";
                         else opts += name;
                     }
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.88f, 1.0f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.65f, 0.72f, 1.0f));
                     ImGui::TextWrapped("%s", opts.c_str());
                     ImGui::PopStyleColor();
                 } else {
@@ -645,19 +960,19 @@ void DrawGameMenu(vk::Extent2D extent) {
                     ImGui::Dummy({bar_w, bar_h + 4.0f * scale});
                     char range_buf[160];
                     if (st.kind == ControlKind::IntSlider) {
-                        std::snprintf(range_buf, sizeof(range_buf), "Range: %d%s .. %d%s%s%s",
+                        std::snprintf(range_buf, sizeof(range_buf), "%d%s to %d%s%s%s",
                                       static_cast<int>(std::llround(st.min_value)), st.unit_suffix.c_str(),
                                       static_cast<int>(std::llround(st.max_value)), st.unit_suffix.c_str(),
-                                      st.original_known ? "    |    Original tick: " : "",
-                                      st.original_known ? (st.formatted_original + " (Default)").c_str() : "");
+                                      st.original_known ? "     Default: " : "",
+                                      st.original_known ? st.formatted_original.c_str() : "");
                     } else {
-                        std::snprintf(range_buf, sizeof(range_buf), "Range: %.2f%s .. %.2f%s%s%s",
+                        std::snprintf(range_buf, sizeof(range_buf), "%.2f%s to %.2f%s%s%s",
                                       st.min_value, st.unit_suffix.c_str(),
                                       st.max_value, st.unit_suffix.c_str(),
-                                      st.original_known ? "    |    Original tick: " : "",
-                                      st.original_known ? (st.formatted_original + " (Default)").c_str() : "");
+                                      st.original_known ? "     Default: " : "",
+                                      st.original_known ? st.formatted_original.c_str() : "");
                     }
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.50f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.65f, 0.72f, 1.0f));
                     ImGui::TextWrapped("%s", range_buf);
                     ImGui::PopStyleColor();
                 }
@@ -679,15 +994,18 @@ void DrawGameMenu(vk::Extent2D extent) {
                 ImGui::TextWrapped("%s", snap.last_action_message.c_str());
                 ImGui::PopStyleColor();
             } else {
-                ImGui::TextWrapped("Left/Right: adjust value | Apply Changes: commit");
+                ImGui::TextDisabled(state.editing ? "Left / Right changes the value. A keeps it, B undoes it." : "Press A on a row to change it. Apply Changes keeps your changes.");
             }
             ImGui::PopFont();
         }
     } else if (state.page == Page::Upscaling) {
         using namespace NativeUpscaler;
         if (!TitleSupported()) {
+            ImGui::TextUnformatted("Upscaling is not available for this game.");
             ImGui::PushFont(nullptr, 16.0f * scale);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextWrapped("%s", Status().c_str());
+            ImGui::PopStyleColor();
             ImGui::PopFont();
             row(0, "Back", nullptr);
         } else {
@@ -749,8 +1067,10 @@ void DrawGameMenu(vk::Extent2D extent) {
         }
     } else if (state.page == Page::Cheats) {
         const auto cheats = Loader::GamePatch::ListCheats();
-        if (cheats.empty())
+        if (cheats.empty()) {
+            ImGui::TextUnformatted("There are no cheats for this game.");
             ImGui::TextDisabled("%s", Loader::GamePatch::CheatStatus().c_str());
+        }
         // A patch file can hold more patches than fit on the screen (28 in one we use): only the rows that fit are
         // drawn, the window follows the selection, and a bar on the right shows where it is in the list.
         const int   total   = static_cast<int>(cheats.size()) + 1; // the patches and Back
@@ -759,7 +1079,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         ImGui::PushFont(nullptr, 19.0f * scale);
         const float spacing = 4.0f * scale;
         const float fixed   = 330.0f * scale;                       // title, header, hint lines, the note, padding
-        const int   fit     = std::max(3, static_cast<int>((display.y * 0.92f - fixed) / (row_height + spacing)));
+        const int   fit     = std::max(3, static_cast<int>((display.y * 0.86f - fixed) / (row_height + spacing)));
         const int   shown   = std::min(total, fit);
         static int  first   = 0;
         if (state.selected < first) first = state.selected;
@@ -767,7 +1087,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         first = std::clamp(first, 0, total - shown);
         ImGui::PushFont(nullptr, 16.0f * scale);
         if (first > 0)
-            ImGui::TextDisabled("^ %d more above", first);
+            ImGui::TextDisabled("%d more above", first);
         ImGui::PopFont();
         const float list_top = ImGui::GetCursorScreenPos().y;
         for (int index = first; index < first + shown; ++index) {
@@ -801,7 +1121,7 @@ void DrawGameMenu(vk::Extent2D extent) {
         }
         ImGui::PushFont(nullptr, 16.0f * scale);
         if (first + shown < total)
-            ImGui::TextDisabled("v %d more below", total - first - shown);
+            ImGui::TextDisabled("%d more below", total - first - shown);
         ImGui::PopFont();
         ImGui::PopFont();
         ImGui::PopStyleVar();
@@ -817,15 +1137,51 @@ void DrawGameMenu(vk::Extent2D extent) {
         ImGui::PopFont();
 	} else {
 		ImGui::TextUnformatted("Exit the game?");
-		ImGui::TextDisabled("Progress the game has not saved is lost.");
-		row(ConfirmExitGame, "Exit game", nullptr);
-		row(ConfirmCancel, "Cancel", nullptr);
+		ImGui::TextDisabled("Any progress that has not been saved will be lost.");
+		row(ConfirmExitGame, "Exit Game", nullptr);
+		row(ConfirmCancel, "Keep Playing", nullptr);
 	}
 	ImGui::Separator();
 	ImGui::PushFont(nullptr, 17.0f * scale);
-	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-	ImGui::TextWrapped("%s", hint);
-	ImGui::PopStyleColor();
+	{
+		// The prompts: the drawn buttons of the pad that is connected, each with what it does.
+		std::pair<HintKind, const char*> keys[6];
+		int                              n_keys = 0;
+		if (state.editing) {
+			keys[n_keys++] = {HintKind::Adjust, "Change"};
+			keys[n_keys++] = {HintKind::Accept, "Keep"};
+			keys[n_keys++] = {HintKind::Back, "Undo"};
+		} else {
+			keys[n_keys++] = {HintKind::Accept, "Select"};
+			keys[n_keys++] = {HintKind::Back, "Back"};
+			if (state.page != Page::ConfirmExit) keys[n_keys++] = {HintKind::Tabs, "Tabs"};
+			if (state.page == Page::Graphics) {
+				keys[n_keys++] = {HintKind::Apply, "Apply"};
+				keys[n_keys++] = {HintKind::Save, "Save"};
+			}
+			keys[n_keys++] = {HintKind::Close, "Close"};
+		}
+		auto*        draw  = ImGui::GetWindowDrawList();
+		const ImVec2 pos   = ImGui::GetCursorScreenPos();
+		const float  h     = ImGui::GetTextLineHeight() + 6.0f * scale;
+		const float  right = pos.x + ImGui::GetContentRegionAvail().x;
+		float        x     = pos.x;
+		float        y     = pos.y;
+		for (int ki = 0; ki < n_keys; ++ki) {
+			const auto& [kind, what] = keys[ki];
+			const ImVec2 ws = ImGui::CalcTextSize(what);
+			const float  gw = HintGlyphWidth(kind, pad, h, scale);
+			const float  w  = gw + 8.0f * scale + ws.x;
+			if (x > pos.x && x + w > right) { // out of room: continue on the next line
+				x = pos.x;
+				y += h + 4.0f * scale;
+			}
+			DrawHintGlyph(draw, {x, y}, kind, pad, h, scale);
+			draw->AddText({x + gw + 8.0f * scale, y + 3.0f * scale}, IM_COL32(170, 176, 188, 255), what);
+			x += w + 26.0f * scale;
+		}
+		ImGui::Dummy({1.0f, y + h - pos.y});
+	}
 	ImGui::PopFont();
 	ImGui::End();
 	ImGui::PopFont();

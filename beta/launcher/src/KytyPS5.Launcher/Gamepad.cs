@@ -2,7 +2,8 @@ using System.Runtime.InteropServices;
 
 namespace KytyPS5;
 
-internal enum PadAction { Up, Down, Left, Right, Accept, Back, Settings, Library, Previous, Next, Menu }
+internal enum PadFamily { Xbox, PlayStation, Nintendo }
+internal enum PadAction { Up, Down, Left, Right, Accept, Back, Settings, Library, Previous, Next, Menu, Options }
 
 /// <summary>SDL's mapped controller API supports DualSense, Xbox and standard pads. No render loop.</summary>
 internal sealed class Gamepad : IDisposable
@@ -14,7 +15,25 @@ internal sealed class Gamepad : IDisposable
     private uint _previous;
     private long _scanAt;
     private readonly Dictionary<PadAction, long> _repeats = [];
+    private bool _stickLeft, _stickRight, _stickUp, _stickDown;
     public bool Connected { get; private set; }
+    private int _type;
+    public PadFamily Family { get; private set; } = PadFamily.Xbox;
+    // Button names as printed on the connected pad (Xbox naming until a pad says otherwise).
+    public string AcceptLabel => Family switch { PadFamily.PlayStation => "Cross", PadFamily.Nintendo => "B", _ => "A" };
+    public string BackLabel => Family switch { PadFamily.PlayStation => "Circle", PadFamily.Nintendo => "A", _ => "B" };
+    public string LibraryLabel => Family switch { PadFamily.PlayStation => "Square", PadFamily.Nintendo => "Y", _ => "X" };
+    public string SettingsLabel => Family switch { PadFamily.PlayStation => "Triangle", PadFamily.Nintendo => "X", _ => "Y" };
+    public string PreviousLabel => Family switch { PadFamily.PlayStation => "L1", PadFamily.Nintendo => "L", _ => "LB" };
+    public string NextLabel => Family switch { PadFamily.PlayStation => "R1", PadFamily.Nintendo => "R", _ => "RB" };
+    private bool _startChorded;
+    public string OptionsLabel => Family switch { PadFamily.PlayStation => "Options", PadFamily.Nintendo => "+", _ => "Menu" };
+    public string MenuLabel => Family switch
+    {
+        PadFamily.PlayStation => _type == 7 ? "Create + Options" : _type == 4 ? "Share + Options" : "Select + Start",
+        PadFamily.Nintendo => "- + +",
+        _ => "View + Menu",
+    };
     public string Name { get; private set; } = "Controller";
     public Gamepad(int? preferredIndex = null)
     {
@@ -49,7 +68,13 @@ internal sealed class Gamepad : IDisposable
                 if (_preferredIndex is { } preferred && i != preferred) continue;
                 if (SDL_IsGameController(i) == 0) continue;
                 _pad = SDL_GameControllerOpen(i);
-                if (_pad != IntPtr.Zero) { Name = Marshal.PtrToStringUTF8(SDL_GameControllerName(_pad)) ?? "Controller"; break; }
+                if (_pad != IntPtr.Zero)
+                {
+                    Name = Marshal.PtrToStringUTF8(SDL_GameControllerName(_pad)) ?? "Controller";
+                    _type = SDL_GameControllerGetType(_pad);
+                    Family = _type is 3 or 4 or 7 ? PadFamily.PlayStation : _type is 5 or 11 or 12 or 13 ? PadFamily.Nintendo : PadFamily.Xbox;
+                    break;
+                }
             }
         }
         Connected = _pad != IntPtr.Zero;
@@ -58,10 +83,13 @@ internal sealed class Gamepad : IDisposable
         for (var i = 0; i <= 14; i++) if (SDL_GameControllerGetButton(_pad, i) != 0) buttons |= 1u << i;
         var x = SDL_GameControllerGetAxis(_pad, 0);
         var y = SDL_GameControllerGetAxis(_pad, 1);
-        if (x < -16000) buttons |= 1u << 13;
-        if (x > 16000) buttons |= 1u << 14;
-        if (y < -16000) buttons |= 1u << 11;
-        if (y > 16000) buttons |= 1u << 12;
+        // The stick needs a clear push to register and a clear release to stop, and only its stronger direction counts,
+        // so a wobbling stick or a diagonal does not press several directions at once.
+        var horizontal = Math.Abs(x) >= Math.Abs(y);
+        _stickLeft = x < -16000 || (_stickLeft && x < -9000) ; _stickRight = x > 16000 || (_stickRight && x > 9000);
+        _stickUp = y < -16000 || (_stickUp && y < -9000); _stickDown = y > 16000 || (_stickDown && y > 9000);
+        if (horizontal) { if (_stickLeft) buttons |= 1u << 13; if (_stickRight) buttons |= 1u << 14; }
+        else { if (_stickUp) buttons |= 1u << 11; if (_stickDown) buttons |= 1u << 12; }
         // Select + Start (SDL buttons 4 and 6) is one virtual button, 15: the Control centre. Guide / PS is left alone.
         if ((buttons & (1u << 4)) != 0 && (buttons & (1u << 6)) != 0) buttons |= 1u << 15;
         var mapping = new (int, PadAction)[] { (11, PadAction.Up), (12, PadAction.Down),
@@ -74,13 +102,21 @@ internal sealed class Gamepad : IDisposable
             if (!active || !held) { _repeats.Remove(action); continue; }
             if ((_previous & (1u << bit)) == 0)
             {
-                result.Add(action); _repeats[action] = now + 380;
+                result.Add(action); _repeats[action] = now + 500;
             }
             else if (action is PadAction.Up or PadAction.Down or PadAction.Left or PadAction.Right &&
                 _repeats.TryGetValue(action, out var at) && now >= at)
             {
-                result.Add(action); _repeats[action] = now + 110;
+                result.Add(action); _repeats[action] = now + 170;
             }
+        }
+        // Start on its own is the console's Options button; with Select it is the Control centre chord above.
+        var start = (buttons & (1u << 6)) != 0;
+        if (start && (buttons & (1u << 4)) != 0) _startChorded = true;
+        if ((_previous & (1u << 6)) != 0 && !start)
+        {
+            if (!_startChorded) result.Add(PadAction.Options);
+            _startChorded = false;
         }
         _previous = buttons;
         return result;
@@ -105,4 +141,5 @@ internal sealed class Gamepad : IDisposable
     [DllImport(Sdl)] private static extern byte SDL_GameControllerGetButton(IntPtr pad, int button);
     [DllImport(Sdl)] private static extern short SDL_GameControllerGetAxis(IntPtr pad, int axis);
     [DllImport(Sdl)] private static extern IntPtr SDL_GameControllerName(IntPtr pad);
+    [DllImport(Sdl)] private static extern int SDL_GameControllerGetType(IntPtr pad);
 }

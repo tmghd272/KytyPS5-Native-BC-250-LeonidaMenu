@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -211,13 +212,14 @@ private:
 #if defined(KYTY_ZARCHIVE_FAST_ENABLED)
         // Keep CPU contention bounded on small APUs. One worker remains an explicit fallback.
         const unsigned hw = std::thread::hardware_concurrency();
-        count = hw >= 8 ? 2 : 1;
+        count = hw >= 12 ? 4 : (hw >= 8 ? 2 : 1); // archive-io-threads-v1
         if (const char* v = std::getenv("KYTY_ARCHIVE_IO_THREADS")) {
             char* end = nullptr;
             const long requested = std::strtol(v, &end, 10);
             if (end != v && *end == '\0') count = static_cast<unsigned>(std::clamp(requested, 1L, 4L));
         }
 #endif
+        std::fprintf(stderr, "[archive-io] %u decompression thread(s)\n", count);
         for (unsigned i = 0; i < count; ++i)
             std::thread([this] { Loop(); }).detach();
 	}

@@ -33,32 +33,79 @@ internal sealed class AudioEngine : IDisposable
         _beforeDeviceOpen = beforeDeviceOpen;
         foreach (var sound in Enum.GetValues<UiSound>())
         {
+            // PS5 interface sounds, when installed (assets/sounds/ui/<name>.wav), replace the built-in ones.
+            if (LoadUiFile(sound.ToString().ToLowerInvariant()) is { } fromFile) { _sounds[sound] = fromFile; continue; }
             using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("KytyPS5.Sound." + sound.ToString().ToLowerInvariant());
             if (resource is null) continue;
             using var bytes = new MemoryStream(); resource.CopyTo(bytes);
             var pcm = new float[bytes.Length / 4]; Buffer.BlockCopy(bytes.ToArray(), 0, pcm, 0, pcm.Length * 4); _sounds[sound] = pcm;
         }
+        if (!_sounds.ContainsKey(UiSound.Dialog) && _sounds.TryGetValue(UiSound.Open, out var open)) _sounds[UiSound.Dialog] = open;
         Sounds = new UiSoundRouter(Play);
         _pump = Task.Run(Pump);
     }
 
-    public void Configure(AudioPreferences options, float previewGain = 1)
+    private static float[]? LoadUiFile(string name)
+    {
+        foreach (var root in new[] { Environment.GetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT"), Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..")) })
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            var path = Path.Combine(root, "assets", "sounds", "ui", name + ".wav");
+            try { if (File.Exists(path) && ReadWav(File.ReadAllBytes(path)) is { } pcm) return pcm; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return null;
+    }
+
+    /// <summary>16-bit PCM WAV at 48 kHz, stereo or mono, as interleaved stereo floats; anything else is ignored.</summary>
+    private static float[]? ReadWav(byte[] wav)
+    {
+        if (wav.Length < 44 || BitConverter.ToUInt32(wav, 0) != 0x46464952 || BitConverter.ToUInt32(wav, 8) != 0x45564157) return null;
+        int channels = 0, rate = 0, bits = 0;
+        for (var at = 12; at + 8 <= wav.Length;)
+        {
+            var id = BitConverter.ToUInt32(wav, at); var size = (int)Math.Min(BitConverter.ToUInt32(wav, at + 4), (uint)(wav.Length - at - 8));
+            if (id == 0x20746d66 && size >= 16) { channels = BitConverter.ToUInt16(wav, at + 10); rate = BitConverter.ToInt32(wav, at + 12); bits = BitConverter.ToUInt16(wav, at + 22); }
+            else if (id == 0x61746164)
+            {
+                if (rate != 48000 || bits != 16 || channels is not (1 or 2)) return null;
+                var frames = size / (2 * channels); var pcm = new float[frames * 2];
+                for (var n = 0; n < frames; n++)
+                {
+                    var l = BitConverter.ToInt16(wav, at + 8 + n * channels * 2) / 32768f;
+                    pcm[n * 2] = l; pcm[n * 2 + 1] = channels == 2 ? BitConverter.ToInt16(wav, at + 8 + n * 4 + 2) / 32768f : l;
+                }
+                return pcm;
+            }
+            at += 8 + size + (size & 1);
+        }
+        return null;
+    }
+
+    /// <summary>A game's own music has its own level, 1 being the level it was authored at; it does not follow the dashboard music volume.</summary>
+    public void Configure(AudioPreferences options, float gameMusicLevel = 1, bool gameMusic = false)
     {
         lock (_sync)
         {
-            _mixer.SetVolumes(options.MusicEnabled ? options.MusicVolume / 100f * previewGain : 0,
+            _mixer.SetVolumes(!options.MusicEnabled ? 0 : gameMusic ? gameMusicLevel : options.MusicVolume / 100f,
                 options.SoundsEnabled ? options.SoundsVolume / 100f : 0);
             if (!options.SoundsEnabled || options.SoundsVolume == 0) _mixer.ClearEffects();
         }
     }
 
+    private static bool IsGameMusic(string? path) => path is not null && path.EndsWith(".at9", StringComparison.OrdinalIgnoreCase);
+
     public async Task SelectMusicAsync(string? source)
     {
         int generation;
         CancellationTokenSource selection;
+        bool sequential;
         lock (_sync)
         {
             if (_disposed || _selected == source && (_prepared is not null || _selectionStop is not null || source is null)) return;
+            // Switching between games' own music: the old track starts fading out right away and the next one begins after it.
+            sequential = source is not null && (IsGameMusic(source) || IsGameMusic(_selected));
+            if (sequential) _mixer.StopMusic(500);
             _selectionStop?.Cancel();
             selection = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token); _selectionStop = selection;
             generation = ++_generation; _selected = source; _prepared = null;
@@ -79,7 +126,7 @@ internal sealed class AudioEngine : IDisposable
                 {
                     if (_disposed || generation != _generation) return;
                     _prepared = prepared;
-                    _mixer.ChangeMusic(next); next = null; _musicStatus = "Music ready";
+                    _mixer.ChangeMusic(next, sequential); next = null; _musicStatus = "Music ready";
                 }
             }
             finally { next?.Dispose(); }
@@ -254,7 +301,7 @@ internal sealed class UiSoundRouter(Action<UiSound> play)
 {
     private int _depth;
     private UiSound? _pending;
-    private long _lastMove, _quietFocusUntil;
+    private long _lastMove, _quietFocusUntil, _lastBlocked;
     private bool _flushing;
     private bool _scheduled;
     public Action<Action> Schedule { get; set; } = callback => callback();
@@ -263,14 +310,16 @@ internal sealed class UiSoundRouter(Action<UiSound> play)
     private sealed class Scope(UiSoundRouter owner) : IDisposable { public void Dispose() { if (--owner._depth == 0) owner.QueueFlush(); } }
     private static int Priority(UiSound sound) => sound switch
     {
-        UiSound.Launch or UiSound.Error => 100, UiSound.Previous or UiSound.Next => 90,
+        UiSound.Launch or UiSound.Error => 100,
+        UiSound.Blocked => 20, UiSound.Previous or UiSound.Next => 90,
         UiSound.Enable or UiSound.Disable => 85, UiSound.Back => 80,
-        UiSound.Open or UiSound.Close => 70, UiSound.Confirm => 50, _ => 10,
+        UiSound.Open or UiSound.Close or UiSound.Dialog => 70, UiSound.Confirm => 50, _ => 10,
     };
     public void Request(UiSound sound)
     {
         var now = Environment.TickCount64;
         if (sound == UiSound.Move && (now < _quietFocusUntil || now - _lastMove < 55)) return;
+        if (sound == UiSound.Blocked && now - _lastBlocked < 260) return; // holding a direction at an edge must not machine-gun the sound
         if (_pending is null || Priority(sound) > Priority(_pending.Value)) _pending = sound;
         if (_depth == 0) QueueFlush();
     }
@@ -286,6 +335,7 @@ internal sealed class UiSoundRouter(Action<UiSound> play)
         _pending = null; _flushing = true;
         try
         {
+            if (sound == UiSound.Blocked) _lastBlocked = Environment.TickCount64;
             if (sound == UiSound.Move) _lastMove = Environment.TickCount64;
             else _quietFocusUntil = Environment.TickCount64 + 110;
             play(sound); Emitted++;

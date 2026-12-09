@@ -6,7 +6,7 @@
   </Style>
   <Style Selector="Button">
     <Setter Property="HorizontalAlignment" Value="Stretch" />
-    <Setter Property="Background" Value="#18202D" />
+    <Setter Property="Background" Value="#1B1E26" />
     <Setter Property="Foreground" Value="#F5F6FA" />
     <Setter Property="BorderThickness" Value="2" />
     <Setter Property="BorderBrush" Value="Transparent" />
@@ -14,13 +14,14 @@
     <Setter Property="MinHeight" Value="58" />
     <Setter Property="Padding" Value="22,12" />
     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="FocusAdorner" Value="{x:Null}" />
   </Style>
   <Style Selector="Button:pointerover /template/ ContentPresenter">
     <Setter Property="Background" Value="#2A3545" />
   </Style>
   <Style Selector="Button:focus /template/ ContentPresenter">
     <Setter Property="BorderBrush" Value="White" />
-    <Setter Property="Background" Value="#303B4A" />
+    <Setter Property="Background" Value="#26FFFFFF" />
   </Style>
   <Style Selector="Button.active /template/ ContentPresenter">
     <Setter Property="Background" Value="#E8EDF4" />
@@ -40,14 +41,234 @@
   </Style>
   <Style Selector="Button.nav">
     <Setter Property="Background" Value="Transparent" />
-    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="CornerRadius" Value="4" />
     <Setter Property="FontSize" Value="23" />
     <Setter Property="Padding" Value="20,13" />
   </Style>
+  <Style Selector="Button.nav.active /template/ ContentPresenter">
+    <Setter Property="Background" Value="#1FFFFFFF" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
   <Style Selector="Button.top">
     <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="#8E95A3" />
+    <Setter Property="FontSize" Value="27" />
+    <Setter Property="Padding" Value="16,8" />
+    <Setter Property="MinHeight" Value="48" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="CornerRadius" Value="10" />
+  </Style>
+  <Style Selector="Button.top.active">
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.top.active /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
+  <Style Selector="Button.top:focus /template/ ContentPresenter">
+    <Setter Property="Foreground" Value="White" />
+    <Setter Property="BorderBrush" Value="#B3FFFFFF" />
+  </Style>
+  <Style Selector="Button.poster">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="MinWidth" Value="0" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="CornerRadius" Value="15" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="HorizontalAlignment" Value="Left" />
+  </Style>
+  <Style Selector="Button.poster:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.poster.selected /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#E6E8EC" />
+  </Style>
+  <Style Selector="Button.poster:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="White" />
+  </Style>
+  <Style Selector="Button.trophyCard">
+    <Setter Property="HorizontalAlignment" Value="Left" />
+    <Setter Property="Width" Value="300" />
+    <Setter Property="Height" Value="384" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="CornerRadius" Value="11" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.card">
+    <Setter Property="HorizontalAlignment" Value="Left" />
+    <Setter Property="Width" Value="344" />
+    <Setter Property="Height" Value="127" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="Padding" Value="14,8" />
+    <Setter Property="CornerRadius" Value="9" />
+    <Setter Property="Background">
+      <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Color="#F022262B" Offset="0" />
+        <GradientStop Color="#F00F1215" Offset="1" />
+      </LinearGradientBrush>
+    </Setter>
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+  </Style>
+  <Style Selector="Button.card /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.card:pointerover /template/ ContentPresenter">
+    <Setter Property="Background">
+      <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Color="#F02B3036" Offset="0" />
+        <GradientStop Color="#F0151A1E" Offset="1" />
+      </LinearGradientBrush>
+    </Setter>
+  </Style>
+  <Style Selector="Button.card:focus /template/ ContentPresenter">
+    <Setter Property="Background">
+      <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+        <GradientStop Color="#F02B3036" Offset="0" />
+        <GradientStop Color="#F0151A1E" Offset="1" />
+      </LinearGradientBrush>
+    </Setter>
+    <Setter Property="BorderBrush" Value="#C0D0D4DA" />
+    <Setter Property="Foreground" Value="#F5F6FA" />
+  </Style>
+  <Style Selector="ProgressBar.plain">
+    <Setter Property="Background" Value="#33FFFFFF" />
+    <Setter Property="Foreground" Value="#E6E8EC" />
+  </Style>
+  <Style Selector="Button.play">
+    <Setter Property="Background" Value="#2EFFFFFF" />
+    <Setter Property="Foreground" Value="#F5F6FA" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="CornerRadius" Value="30" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="FontSize" Value="22" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <Style Selector="Button.play:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#55FFFFFF" />
+  </Style>
+  <Style Selector="Button.play:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="White" />
+    <Setter Property="Foreground" Value="#101722" />
+    <Setter Property="BorderBrush" Value="#B3FFFFFF" />
+  </Style>
+  <Style Selector="Button.round:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#40FFFFFF" />
+    <Setter Property="Foreground" Value="White" />
+    <Setter Property="BorderBrush" Value="White" />
+  </Style>
+  <Style Selector="Button.play /template/ ContentPresenter, Button.round /template/ ContentPresenter, Button.card /template/ ContentPresenter, Button.chip /template/ ContentPresenter, Button.menuItem /template/ ContentPresenter, Button.top /template/ ContentPresenter, Button.trophyCard /template/ ContentPresenter">
+    <Setter Property="Transitions">
+      <Transitions>
+        <BrushTransition Property="Background" Duration="0:0:0.16" />
+        <BrushTransition Property="BorderBrush" Duration="0:0:0.16" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.trophyCard:focus /template/ ContentPresenter, Button.trophyCard:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.trophyCard:focus /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#D0DDE1E6" />
+  </Style>
+  <Style Selector="Button.trophyRow">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="CornerRadius" Value="14" />
+    <Setter Property="Background" Value="#D91D2026" />
+  </Style>
+  <Style Selector="Button.trophyRow /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="Transitions">
+      <Transitions>
+        <BrushTransition Property="Background" Duration="0:0:0.16" />
+        <BrushTransition Property="BorderBrush" Duration="0:0:0.16" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.trophyRow:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#E6242830" />
+  </Style>
+  <Style Selector="Button.trophyRow:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#E6272B33" />
+    <Setter Property="BorderBrush" Value="#D0DDE1E6" />
+  </Style>
+  <Style Selector="Button.chip">
+    <Setter Property="Background" Value="#B3000000" />
+    <Setter Property="Foreground" Value="#F5F6FA" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="Padding" Value="16,0" />
+    <Setter Property="Height" Value="52" />
+    <Setter Property="MinHeight" Value="0" />
+  </Style>
+  <Style Selector="Button.chip:focus /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#E6FFFFFF" />
+  </Style>
+  <Style Selector="Button.round.more:focus /template/ ContentPresenter, Button.round.more:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="White" />
+    <Setter Property="Foreground" Value="#101722" />
+    <Setter Property="BorderBrush" Value="#B3FFFFFF" />
+  </Style>
+  <Style Selector="Button.libChip">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="#F0F2F6" />
     <Setter Property="FontSize" Value="25" />
-    <Setter Property="Padding" Value="20,10" />
+    <Setter Property="Padding" Value="24,0" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button.libChip /template/ ContentPresenter">
+    <Setter Property="Transitions">
+      <Transitions>
+        <BrushTransition Property="Background" Duration="0:0:0.16" />
+        <BrushTransition Property="BorderBrush" Duration="0:0:0.16" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.libChip:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#3A404C" />
+    <Setter Property="BorderBrush" Value="#DDE3EC" />
+  </Style>
+  <Style Selector="Button.menuItem">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="#F5F6FA" />
+    <Setter Property="FontSize" Value="23" />
+    <Setter Property="Padding" Value="22,0" />
+    <Setter Property="MinHeight" Value="62" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Button.menuItem:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#33FFFFFF" />
+    <Setter Property="BorderBrush" Value="#E6FFFFFF" />
+  </Style>
+  <Style Selector="Button.menuItem:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#26FFFFFF" />
+  </Style>
+  <Style Selector="Button.round">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="BorderThickness" Value="3" />
+    <Setter Property="CornerRadius" Value="30" />
+    <Setter Property="Background" Value="#33FFFFFF" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="FontSize" Value="24" />
   </Style>
   <Style Selector="Button.tile">
     <Setter Property="Padding" Value="5" />
@@ -57,13 +278,17 @@
   </Style>
   <Style Selector="Button.tile.selected /template/ ContentPresenter">
     <Setter Property="BorderBrush" Value="White" />
-    <Setter Property="Background" Value="#344459" />
+    <Setter Property="Background" Value="#3A4150" />
+  </Style>
+  <Style Selector="Button.setting.editing /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#FFB040" />
+    <Setter Property="BorderThickness" Value="2" />
   </Style>
   <Style Selector="Button.setting">
-    <Setter Property="MinHeight" Value="91" />
-    <Setter Property="Padding" Value="25,17" />
-    <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="Background" Value="#161E2B" />
+    <Setter Property="MinHeight" Value="76" />
+    <Setter Property="Padding" Value="24,14" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="#0FFFFFFF" />
   </Style>
   <Style Selector="Button.tribute">
     <Setter Property="CornerRadius" Value="14" />
@@ -86,5 +311,49 @@
     <Setter Property="FontSize" Value="23" />
     <Setter Property="MinHeight" Value="60" />
     <Setter Property="CornerRadius" Value="8" />
+  </Style>
+  <!-- PS5-style Settings -->
+  <Style Selector="Button.gear">
+    <Setter Property="CornerRadius" Value="25" />
+    <Setter Property="BorderThickness" Value="0" />
+  </Style>
+  <Style Selector="Button.gear:focus /template/ ContentPresenter, Button.gear:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#A0868B96" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.psRow, Button.psSub">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="MinHeight" Value="82" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="Button.psSub">
+    <Setter Property="MinHeight" Value="87" />
+    <Setter Property="Padding" Value="22,0" />
+  </Style>
+  <Style Selector="Button.psRow:pointerover /template/ ContentPresenter, Button.psSub:pointerover /template/ ContentPresenter, Button.setting:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#14FFFFFF" />
+  </Style>
+  <Style Selector="Button.psRow:focus /template/ ContentPresenter, Button.psSub:focus /template/ ContentPresenter, Button.setting:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#6A5B6577" />
+    <Setter Property="BorderBrush" Value="#A3ABBA" />
+  </Style>
+  <Style Selector="Button.psSub.active /template/ ContentPresenter">
+    <Setter Property="Background" Value="#18FFFFFF" />
+    <Setter Property="Foreground" Value="White" />
+  </Style>
+  <Style Selector="Button.psSub.active:focus /template/ ContentPresenter">
+    <Setter Property="Background" Value="#6A5B6577" />
+  </Style>
+  <Style Selector="Button.setting">
+    <Setter Property="MinHeight" Value="82" />
+    <Setter Property="Padding" Value="14,0" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="Button.setting.editing:focus /template/ ContentPresenter, Button.setting.editing /template/ ContentPresenter">
+    <Setter Property="BorderBrush" Value="#FFB040" />
   </Style>
 </Styles>

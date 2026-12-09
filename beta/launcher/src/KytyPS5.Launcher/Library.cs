@@ -11,8 +11,8 @@ internal sealed class Preferences
     public List<string> ExcludedGames { get; set; } = [];
     public bool Fullscreen { get; set; } = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") == "labwc";
     public string Theme { get; set; } = "Midnight";
-    public bool PlayTitleMusic { get; set; }
-    public int MusicVolume { get; set; } = 75;
+    public bool GameMusicOff { get; set; } // the game's own menu music (snd0) plays unless this is set
+    public int GameMusicVolume { get; set; } = 100; // 100% is the level the console plays the game's music at
     public string LastGame { get; set; } = "";
     public bool GridView { get; set; }
     public AudioPreferences Audio { get; set; } = new();
@@ -36,8 +36,7 @@ internal sealed class Preferences
                 var json = JsonNode.Parse(File.ReadAllText(legacy));
                 result.GameFolders = json?["GameFolders"]?.Deserialize<List<string>>() ?? [];
                 result.ExcludedGames = json?["ExcludedGames"]?.Deserialize<List<string>>() ?? [];
-                result.PlayTitleMusic = json?["PlayTitleMusic"]?.GetValue<bool>() ?? false;
-                result.MusicVolume = (int)((json?["TitleMusicVolume"]?.GetValue<double>() ?? .75) * 100);
+                if (json?["PlayTitleMusic"] is JsonValue music && music.TryGetValue<bool>(out var on)) result.GameMusicOff = !on; // keep the desktop launcher's choice
             }
             result.GameFolders = result.GameFolders.Concat(KytyBridge.ImportKytyGameFolders()).Distinct().ToList();
             return result;
@@ -86,7 +85,7 @@ internal sealed record Game(string Name, string TitleId, string Version, string 
         catch (Exception e) when (e is IOException or JsonException or InvalidOperationException) { }
         string? Art(params string[] candidates) => candidates.Select(x => System.IO.Path.Combine(sys, x)).FirstOrDefault(File.Exists);
         return new Game(name, id, version, System.IO.Path.GetFullPath(path),
-            Art("icon0.png", "icon0.dds", "icon0.jpg"), Art("pic1.png", "pic0.png", "pic1.jpg", "pic0.jpg"))
+            Art("icon0.png", "icon0.dds", "icon0.jpg"), Art("pic0.png", "pic0.jpg")) // pic0 is the menu background; pic1 is the loading screen
             { SupportsActivityLaunch = supportsActivity };
     }
 

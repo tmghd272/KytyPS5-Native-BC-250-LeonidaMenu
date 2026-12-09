@@ -5673,6 +5673,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			std::vector<uint32_t> wait_pk;
 			if (as_written) {
 				wait_pk.assign(pk.begin(), pk.end());
+static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static int wait_ge_logged = 0; if (wait_ge_env != nullptr && wait_ge_env[0] == 49 && !m_compute_ring && !wide && w.function == 3u && w.mask == 0xffffffffull && w.ref >= 0x100ull && wait_pk.size() >= 6u && (wait_pk[1] & 7u) == 3u) { wait_pk[1] = (wait_pk[1] & ~7u) | 5u; if (wait_ge_logged < 5) { ++wait_ge_logged; std::fprintf(stderr, "native wait-ge: gfx wait on 0x%llx ref 0x%llx runs as greater-or-equal (%d of 5 logged)%c", (unsigned long long)w.addr, (unsigned long long)w.ref, wait_ge_logged, 10); } }
 				if (m_compute_ring && !MecPlainOp(op)) {
 					wait_pk[0] |= 2u; // KYTY_NATIVE_GPU_ACB_PLAIN without the wait's opcode: the compute shader-type bit
 				}

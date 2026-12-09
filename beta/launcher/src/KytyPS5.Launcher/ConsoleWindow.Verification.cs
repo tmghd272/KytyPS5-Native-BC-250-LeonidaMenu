@@ -160,52 +160,9 @@ internal sealed partial class ConsoleWindow
                 Accept(Named("ApplyProfile0"));
                 Check(ImplementationSettings.Base(_values) == "dmoraza", "Dmorazasanchez reapplies the validated baseline");
                 await Task.Delay(60);
-                Accept(Named("ProfileTribute1")); await Capture("mastag");
-                Check(_page == "ode" && _odeScroll is not null, "MastaG’s profile reference opens the full ode");
-                Navigate(PadAction.Back); await Task.Delay(70);
-                Check(_page == "settings" && FocusManager?.GetFocusedElement() == Named("ProfileTribute1"),
-                    "Back restores focus to the profile’s tribute link");
-                Accept(Named("ProfileTribute2")); await Capture("superkeka");
-                Check(_page == "ode", "Superkeka’s profile reference opens the full ode");
-                Navigate(PadAction.Back);
-                ShowSettings(null, "Upscaling"); await Task.Delay(60);
-                Accept(Named("HelixTribute")); await Capture("lonewolf0622");
-                Check(_page == "ode" && _odeScroll is not null &&
-                      _odeScroll.GetVisualDescendants().OfType<Avalonia.Controls.TextBlock>().Any(x => x.Text == "Lonewolf — The Weaver of Light"),
-                    "HelixSR links to Lonewolf0622, retaining the original poem title");
-                Check(_odeScroll!.Extent.Height > _odeScroll.Viewport.Height && _odeScroll.Offset.Y == 0, "Ode opens with a scrollable poem at the top");
-                for (var i = 0; i < 6; i++) Navigate(PadAction.Down);
-                await Capture("lonewolf0622-couplet");
-                Check(_odeScroll.Offset.Y > 0 && Math.Abs(_odeScroll.Offset.Y + _odeScroll.Viewport.Height - _odeScroll.Extent.Height) < 1,
-                    "Controller scrolls through the concluding couplet");
-                Navigate(PadAction.Back); await Task.Delay(70);
-                Check(FocusManager?.GetFocusedElement() == Named("HelixTribute"), "Back restores focus to the HelixSR tribute link");
-                OpenPage("home");
-                Focus(_tabs[0]);
-                for (var i = 0; i < 3; i++) Navigate(PadAction.Right);
-                Navigate(PadAction.Accept); await Capture("tributes");
-                Check(_page == "tributes" && _tributeActions.Take(3).Select(b => b.Tag)
-                    .SequenceEqual(new object[] { "superkeka", "mastag", "lonewolf0622" }), "Main navigation opens three equal contributor cards");
-                Navigate(PadAction.Right); Navigate(PadAction.Accept); await Task.Delay(70);
-                Navigate(PadAction.Back); await Task.Delay(70);
-                Check(_page == "tributes" && Equals((FocusManager?.GetFocusedElement() as Avalonia.Controls.Button)?.Tag, "mastag"),
-                    "Returning from a tribute restores the selected card");
-                var bundleRoot = Environment.GetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT");
-                var incomplete = System.IO.Path.Combine(directory, "incomplete");
-                var incompleteTributes = System.IO.Path.Combine(incomplete, "tributes");
-                Directory.CreateDirectory(incompleteTributes);
-                File.Copy(System.IO.Path.Combine(Tributes.DirectoryPath, "contributors.json"),
-                    System.IO.Path.Combine(incompleteTributes, "contributors.json"), overwrite: true);
-                try
-                {
-                    Environment.SetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT", incomplete);
-                    ShowOde("mastag", () => ShowTributes("mastag"));
-                }
-                finally { Environment.SetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT", bundleRoot); }
-                await Task.Delay(70);
-                Check(_page == "ode" && _odeScroll!.GetVisualDescendants().OfType<Avalonia.Controls.TextBlock>()
-                    .Any(t => t.Text == "The local ode file is unavailable."), "A missing Markdown file displays a readable fallback");
-                Navigate(PadAction.Back);
+                ShowSettings(null, "About"); await Task.Delay(60); await Capture("about");
+                Check(_rows.Count >= 4 && _rows.Take(3).All(row => row.Tag is Avalonia.Controls.TextBlock),
+                    "About lists the credits as plain rows followed by the software credits");
                 ShowSettings(null, "Developer"); OpenDeveloperGroup("Kernel capabilities"); await Capture("kernel-capabilities");
                 Check(_rows.Count == 5, "Kernel capability view includes GEM_VA2, deferred TLB batching, explicit sync and EOP");
                 _developerCategory = null; _developerSearch = "KYTY_APR_READAHEAD_MB"; RefreshSettingsFocus(); await Task.Delay(70);
@@ -327,9 +284,13 @@ internal sealed partial class ConsoleWindow
             Check(FocusManager?.GetFocusedElement() == _rows[0], "Controller enters the upscaling settings");
             var original = _values["upscaler"];
             Navigate(PadAction.Right);
-            Check(_values["upscaler"] != original, "D-pad changes and persists a setting");
-            Navigate(PadAction.Left);
-            Check(_values["upscaler"] == original, "D-pad reverses a choice");
+            Check(_values["upscaler"] == original, "D-pad does not change a value before A has picked it");
+            Navigate(PadAction.Accept); Navigate(PadAction.Right);
+            Check(_values["upscaler"] != original, "A then D-pad changes and persists a setting");
+            Navigate(PadAction.Next); Navigate(PadAction.Down);
+            Check(_page == "settings" && _editRow is not null, "Shoulder buttons and Up / Down are locked while a value is edited");
+            Navigate(PadAction.Back);
+            Check(_values["upscaler"] == original && _editRow is null, "B undoes the edit");
             await Capture("upscaling");
             for (var i = 0; i < _groups.Length; i++)
             {
@@ -350,11 +311,12 @@ internal sealed partial class ConsoleWindow
             ShowSettings(Selected, "Display"); await Capture("screen-video");
             ShowSettings(null, "Audio"); await Task.Delay(150);
             _preferences.Audio.MusicVolume = 15; _preferences.Audio.SoundsVolume = 65; SaveAudio(); SetCategory(_category); await Task.Delay(100);
-            Focus(_rows[2]); Navigate(PadAction.Right);
+            Focus(_rows[2]); Navigate(PadAction.Accept); Navigate(PadAction.Right); Navigate(PadAction.Accept);
             Check(_preferences.Audio.MusicVolume == 20 && _preferences.Audio.SoundsVolume == 65, "Controller adjusts music slider without changing effects volume");
-            Navigate(PadAction.Left); Focus(_rows[4]); Navigate(PadAction.Left);
+            Navigate(PadAction.Accept); Navigate(PadAction.Left); Navigate(PadAction.Accept);
+            Focus(_rows[4]); Navigate(PadAction.Accept); Navigate(PadAction.Left); Navigate(PadAction.Accept);
             Check(_preferences.Audio.MusicVolume == 15 && _preferences.Audio.SoundsVolume == 60, "Controller adjusts effects slider independently");
-            Navigate(PadAction.Right);
+            Navigate(PadAction.Accept); Navigate(PadAction.Right); Navigate(PadAction.Accept);
             await Task.Delay(200);
             var restoredAudio = Preferences.Load().Audio;
             Check(restoredAudio.MusicVolume == 15 && restoredAudio.SoundsVolume == 65, "Both live slider values persist");

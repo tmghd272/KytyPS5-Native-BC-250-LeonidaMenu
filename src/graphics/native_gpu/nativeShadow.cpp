@@ -105,6 +105,27 @@ std::atomic<uint64_t> g_held_wait_us {0};
 std::atomic<uint64_t> g_dcb_jobs {0};
 std::atomic<uint64_t> g_rewind_stops {0}, g_rewind_stop_us {0}, g_rewind_stop_max_us {0}; // m_rewind_rest: stop to seen valid
 std::atomic<uint64_t> g_rewind_deep_stops {0}; // RewindStop::deep splits
+// last-label-v1: the last write emitted to each label (direct-mapped by address), for the watchdog's report of who
+// should have written the value a stuck wait is missing. Racy on purpose (diagnostics only), costs one store per write.
+struct LastLabel {
+	uint64_t addr  = 0;
+	uint64_t value = 0;
+	uint64_t emit  = 0; // Emit count when it was recorded
+	uint32_t queue = 0;
+	uint32_t slot  = 0;
+	uint8_t  gpu   = 0;
+	uint8_t  known = 0;
+};
+static constexpr size_t kLastLabelN = 65536;
+static LastLabel*       g_last_label = nullptr;
+static void NoteLastLabel(uint64_t addr, uint64_t value, bool gpu, bool known, uint32_t queue, uint32_t slot, uint64_t emit) {
+	static LastLabel* t = [] {
+		g_last_label = new LastLabel[kLastLabelN];
+		return g_last_label;
+	}();
+	LastLabel& e = t[(addr >> 2) & (kLastLabelN - 1)];
+	e = LastLabel {addr, value, emit, queue, slot, static_cast<uint8_t>(gpu), static_cast<uint8_t>(known)};
+}
 // KYTY_NATIVE_GPU_REWIND_STREAM=1: a DCB cut at a REWIND keeps its stream open for the rest (LabelPipeline::Work).
 static bool RewindStreamOn() {
 	static const bool on = [] {
@@ -5000,6 +5021,8 @@ public:
 		double               logged_prog   = -1.0;
 		WatchTrigger         logged_kind   = WatchTrigger::None;
 		double               not_ours_prog = -1.0;
+		double               nudged_prog   = -1.0;
+		uint32_t             nudge_count   = 0;
 		const struct timespec nap          = {0, static_cast<long>(m_watch_poll_ms * 1e6)};
 		for (;;) {
 			nanosleep(&nap, nullptr);
@@ -5073,6 +5096,7 @@ public:
 			              err != 0 ? std::strerror(-err) : "");
 			if (trig == WatchTrigger::StreamParkLog) {
 				std::fprintf(stderr, "native watch: CPU-side stall: the CP waits for stream chunk %u the worker owes (%s)\n", flag + 1u, detail);
+				LogThreadStates(); // thread-states-v1
 				continue;
 			}
 			if (trig == WatchTrigger::VmFault && !m_watch_fault_exit) {
@@ -5100,6 +5124,19 @@ public:
 					continue;
 				}
 			}
+			// watch-nudge-v1 (KYTY_NATIVE_GPU_WATCH_NUDGE=1): an equality wait whose counter has already passed its value never
+			// holds. Write the value once and let the ring go on, once per stall; a second look at the same stall stops as before.
+			if (trig == WatchTrigger::GfxStall && WatchNudgeOn()) {
+				if (nudged_prog != d.LastProgressMs()) {
+					nudged_prog = d.LastProgressMs();
+					nudge_count = 0;
+				}
+				// Looked at on every pass (the overshoot may show only after the first one), a few writes per stall.
+				if (nudge_count < 8 && NudgeOvershotWaits() != 0) {
+					nudge_count++;
+					continue;
+				}
+			}
 			const double deadline = d.DeadlineMs() * 1e-3;
 			if (m_watch_mode == WatchMode::Log && trig != WatchTrigger::Reset) {
 				// Once per stall (a stall is its start and its last progress) and per fault. A reset has happened already:
@@ -5120,6 +5157,8 @@ public:
 			std::fprintf(stderr, "native watch: %s: %s; stopping the title's GPU work (deadline in %.0f ms)\n", WatchTriggerName(trig), detail,
 			             (deadline - NowSecShadow()) * 1e3);
 			DumpStreamJournalTry();
+			LogPendingWaits(); // hang-wait-log-v1: no m_mutex needed
+			LogThreadStates();
 			if (!m_hang_dump.empty()) {
 				std::unique_lock<std::mutex> lock(m_mutex, std::defer_lock);
 				for (int i = 0; i < 50 && !lock.try_lock(); i++) {
@@ -5141,6 +5180,138 @@ public:
 		}
 #endif
 	}
+	static bool WatchNudgeOn() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_WATCH_NUDGE");
+			return v != nullptr && v[0] == '1';
+		}();
+		return on;
+	}
+	// Equality waits (32-bit, full mask) of unfinished segments whose word has already passed the value they wait for:
+	// the word gets that value, once per word, so the CP can go on. Returns how many it wrote. Takes m_exit_mutex only.
+	uint32_t NudgeOvershotWaits() {
+		std::vector<ExitWaits> pending;
+		{
+			std::lock_guard<std::mutex> l(m_exit_mutex);
+			pending.assign(m_exit_waits.begin(), m_exit_waits.end());
+		}
+		std::set<uint64_t> done_addr;
+		uint32_t           wrote = 0;
+		for (const ExitWaits& e: pending) {
+			if (Reached(e.end_seq, e.slot)) {
+				continue;
+			}
+			for (const WaitCond& w: e.waits) {
+				uint64_t cur = 0;
+				if (w.function != 3 || w.wide || w.mask != 0xffffffffull || m_gem == nullptr || done_addr.count(w.addr) != 0 ||
+				    m_gem->ReadGuest(w.addr, &cur, 4) == 0 || w.Met(cur)) {
+					continue;
+				}
+				const uint32_t gap = static_cast<uint32_t>(cur) - static_cast<uint32_t>(w.ref);
+				if (gap == 0 || gap > 0x100u) { // passed it by a little (a counter that counts up)
+					continue;
+				}
+				const uint64_t v = w.ref;
+				m_gem->WriteGuest(w.addr, &v, 4);
+				done_addr.insert(w.addr);
+				wrote++;
+				std::fprintf(stderr, "native watch: nudge: word 0x%llx was 0x%llx, past the 0x%llx slot %u waits for: set to it\n",
+				             static_cast<unsigned long long>(w.addr), static_cast<unsigned long long>(cur), static_cast<unsigned long long>(w.ref), e.slot);
+			}
+		}
+		if (wrote != 0) {
+			m_submitter->InvalidateGl2(kStopFlushOffset);
+		}
+		return wrote;
+	}
+
+	// thread-states-v1: every thread of the process with its kernel wait function (/proc/self/task/*/wchan), to see what the
+	// worker or submit thread was blocked in during a CPU-side stall. At most 3 reports a run.
+	static void LogThreadStates() {
+		static std::atomic<int> reports {0};
+		if (reports.fetch_add(1) >= 3) {
+			return;
+		}
+		std::fprintf(stderr, "native watch: threads:\n");
+		DIR* d = opendir("/proc/self/task");
+		if (d == nullptr) {
+			return;
+		}
+		auto slurp = [](const std::string& path, size_t max) {
+			std::string out;
+			if (std::FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+				char buf[512];
+				size_t n = std::fread(buf, 1, std::min(sizeof(buf) - 1, max), f);
+				buf[n]   = 0;
+				out      = buf;
+				std::fclose(f);
+			}
+			while (!out.empty() && (out.back() == '\n' || out.back() == '\0')) {
+				out.pop_back();
+			}
+			return out;
+		};
+		while (const dirent* e = readdir(d)) {
+			if (e->d_name[0] == '.') {
+				continue;
+			}
+			const std::string base  = std::string("/proc/self/task/") + e->d_name;
+			const std::string stat  = slurp(base + "/stat", 400);
+			const size_t      close = stat.rfind(')');
+			const char        state = close != std::string::npos && close + 2 < stat.size() ? stat[close + 2] : '?';
+			const std::string wchan = slurp(base + "/wchan", 64);
+			if (state == 'S' && (wchan == "futex_wait_queue" || wchan == "do_epoll_wait" || wchan == "hrtimer_nanosleep" || wchan == "0")) {
+				continue; // ordinary sleepers
+			}
+			std::fprintf(stderr, "native watch:   tid %s %s state %c wchan %s\n", e->d_name, slurp(base + "/comm", 32).c_str(), state,
+			             wchan.empty() ? "-" : wchan.c_str());
+		}
+		closedir(d);
+	}
+
+	// What the unfinished segments' GPU waits read right now, taken under m_exit_mutex only (the submit thread may hold
+	// m_mutex for the whole stall, which skips the hang dump). A wait whose word has passed its ref is one that can
+	// never be met: the label was skipped or written twice.
+	void LogPendingWaits() {
+		std::vector<ExitWaits> pending;
+		{
+			std::lock_guard<std::mutex> l(m_exit_mutex);
+			pending.assign(m_exit_waits.begin(), m_exit_waits.end());
+		}
+		uint32_t shown = 0, open = 0;
+		for (const ExitWaits& e: pending) {
+			if (Reached(e.end_seq, e.slot)) {
+				continue;
+			}
+			open++;
+			for (const WaitCond& w: e.waits) {
+				uint64_t cur = 0;
+				if (m_gem == nullptr || m_gem->ReadGuest(w.addr, &cur, w.wide ? 8 : 4) == 0 || w.Met(cur)) {
+					continue;
+				}
+				if (shown++ < 24) {
+					std::fprintf(stderr,
+					             "native watch: pending wait: slot %u seq %llu word 0x%llx (%s) func %u ref 0x%llx mask 0x%llx now 0x%llx%s\n",
+					             e.slot, static_cast<unsigned long long>(e.end_seq), static_cast<unsigned long long>(w.addr),
+					             w.wide ? "64-bit" : "32-bit", w.function, static_cast<unsigned long long>(w.ref),
+					             static_cast<unsigned long long>(w.mask), static_cast<unsigned long long>(cur),
+					             cur > w.ref && w.function == 3 ? " (past ref, equality can never hold)" : "");
+					const LastLabel* ll = g_last_label != nullptr ? &g_last_label[(w.addr >> 2) & (kLastLabelN - 1)] : nullptr;
+					if (ll != nullptr && ll->addr == w.addr) {
+						std::fprintf(stderr,
+						             "native watch:   last write emitted to it: 0x%llx%s by the %s, queue %u slot %u, emit #%llu (then 0x%llx wanted)\n",
+						             static_cast<unsigned long long>(ll->value), ll->known ? "" : " (value unknown)", ll->gpu ? "GPU" : "CPU/tracker",
+						             ll->queue, ll->slot, static_cast<unsigned long long>(ll->emit), static_cast<unsigned long long>(w.ref));
+					} else {
+						std::fprintf(stderr, "native watch:   no write to it recorded (never emitted by us, or evicted from the table)\n");
+					}
+				}
+				break;
+			}
+		}
+		std::fprintf(stderr, "native watch: %u unfinished segment(s), %u with an unmet wait\n", open, shown);
+	}
+
 	void DumpStreamJournalTry() {
 		std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
 		if (lock.owns_lock()) {
@@ -9621,6 +9792,9 @@ private:
 		const bool holds_possible = !AllWaitsOnGpu() || m_gfx_shared;
 		for (const auto& w: p.seg.writes) {
 			TraceLabel(w.gpu ? 'W' : 'C', queue, w.addr, w.value);
+			if (w.span_dw <= 2) {
+				NoteLastLabel(w.addr, w.value, w.gpu, w.known, queue, slot, m_emits.load(std::memory_order_relaxed));
+			}
 			if (audit) {
 				AuditNoteWrite(w, queue, slot, audit_now);
 			}

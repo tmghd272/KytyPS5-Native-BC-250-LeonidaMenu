@@ -20,16 +20,17 @@ internal sealed partial class ConsoleWindow : Window
     private readonly Grid _scene = new();
     private readonly Image _backdrop = new() { Stretch = Stretch.UniformToFill };
     private readonly ContentControl _body = new();
-    private readonly TextBlock _hints = Text("", 18, "#D4DFED");
+    private readonly StackPanel _hints = new() { Orientation = Orientation.Horizontal, Spacing = 36 };
     private readonly TextBlock _clock = Text("", 20);
     private readonly TextBlock _connection = Text("", 15, "#9EAEC1");
-    private static readonly string[] MainPages = ["home", "library", "settings", "tributes"];
+    private static readonly string[] MainPages = ["home", "library", "settings"];
     private readonly List<Button> _tabs = [];
     private readonly List<Button> _tiles = [];
     private readonly List<Button> _actions = [];
-    private int _homePrimaryActionCount;
     private readonly Dictionary<string, Bitmap> _icons = [];
-    private Bitmap? _backgroundBitmap;
+    private Bitmap? _backgroundBitmap, _pendingBitmap;
+    private readonly Image _backdropIn = new() { Stretch = Stretch.UniformToFill, Opacity = 0, IsHitTestVisible = false, Transitions = Fade(480) };
+    private int _homeSlideFrom = -1;
     private List<Game> _games = [];
     private int _selected;
     private int _artGeneration;
@@ -46,52 +47,97 @@ internal sealed partial class ConsoleWindow : Window
 
     public ConsoleWindow()
     {
+        // The game menu music volume now defaults to 100%: set once, then left alone so a later change sticks.
+        var volumeMarker = System.IO.Path.Combine(Preferences.Root, "game-music-volume-100");
+        if (!File.Exists(volumeMarker))
+        {
+            _preferences.GameMusicVolume = 100; _preferences.Save();
+            try { Directory.CreateDirectory(Preferences.Root); File.WriteAllText(volumeMarker, ""); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         _audio.Configure(_preferences.Audio);
         _audio.Sounds.Schedule = callback => Dispatcher.UIThread.Post(callback, DispatcherPriority.Input);
         Title = "KytyPS5";
         Width = 1440; Height = 810; MinWidth = 960; MinHeight = 540;
-        Background = Brush("#080D16");
+        Background = Brush("#0A0B0E");
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowState = _preferences.Fullscreen || Environment.GetEnvironmentVariable("PS5_MINIMAL_SESSION") == "1"
             ? WindowState.FullScreen : WindowState.Maximized;
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://KytyPS5/Assets/kytyps5.png")));
         var layout = new Grid { RowDefinitions = new("100,*,70") };
+        _layoutGrid = layout;
         _scene.Width = 1600; _scene.Height = 900;
         _scene.Children.Add(_backdrop);
-        _scene.Children.Add(new Border { Background = new LinearGradientBrush {
+        _scene.Children.Add(_backdropIn);
+        _scene.Children.Add(_shadeSide = new Border { Transitions = Fade(), Background = new LinearGradientBrush {
             StartPoint = new RelativePoint(0, .5, RelativeUnit.Relative), EndPoint = new RelativePoint(1, .5, RelativeUnit.Relative),
-            GradientStops = new() { new(Color.Parse("#ED080D16"), 0), new(Color.Parse("#A3080D16"), .45), new(Color.Parse("#28080D16"), 1) } } });
-        _scene.Children.Add(new Border { Background = new LinearGradientBrush {
+            GradientStops = new() { new(Color.Parse("#ED0A0B0E"), 0), new(Color.Parse("#A30A0B0E"), .45), new(Color.Parse("#280A0B0E"), 1) } } });
+        _scene.Children.Add(_shadeBottom = new Border { Transitions = Fade(), Background = new LinearGradientBrush {
             StartPoint = new RelativePoint(.5, 0, RelativeUnit.Relative), EndPoint = new RelativePoint(.5, 1, RelativeUnit.Relative),
-            GradientStops = new() { new(Color.Parse("#A0080D16"), 0), new(Color.Parse("#00080D16"), .38), new(Color.Parse("#F5080D16"), 1) } } });
+            GradientStops = new() { new(Color.Parse("#A00A0B0E"), 0), new(Color.Parse("#000A0B0E"), .38), new(Color.Parse("#F50A0B0E"), 1) } } });
+        _scene.Children.Add(_shadeDim = new Border { Background = Brush("#080A0F"), Opacity = 0, IsHitTestVisible = false, Transitions = Fade() });
         _scene.Children.Add(layout);
-        var header = new Grid { ColumnDefinitions = new("*,Auto"), Margin = new(58, 18, 58, 14) };
-        var navigation = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        foreach (var (label, page) in new[] { ("Games", "home"), ("Library", "library"), ("Settings", "settings"), ("Tributes & Credits", "tributes") })
+        var header = new Grid { ColumnDefinitions = new("*,Auto"), Margin = new(50, 18, 71, 14), Transitions = Fade() };
+        _topBar = header;
+        var navigation = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        foreach (var (label, page) in new[] { ("Games", "home"), ("Library", "library") })
         {
             var button = Button(label, () => OpenPage(page), "top");
+            button.Padding = new(26, 6);
             _tabs.Add(button); navigation.Children.Add(button);
         }
         header.Children.Add(navigation);
-        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 28, VerticalAlignment = VerticalAlignment.Center };
-        brand.Children.Add(_connection);
-        brand.Children.Add(Text("KytyPS5", 26, weight: FontWeight.SemiBold));
-        brand.Children.Add(_clock);
+        // Settings is the gear icon at the right, as on the console; it stays the third entry of the tab row.
+        var gear = Button("", () => OpenPage("settings"), "top");
+        _gearIcon = new Avalonia.Controls.Shapes.Path
+        {
+            Data = Geometry.Parse("M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"),
+            Fill = Brush("#F5F6FA"), Width = 30, Height = 30, Stretch = Stretch.Uniform, Opacity = .75,
+        };
+        gear.Content = _gearIcon; gear.Padding = new(0); gear.MinHeight = 0; gear.Width = 50; gear.Height = 50; gear.Classes.Add("gear"); gear.HorizontalContentAlignment = HorizontalAlignment.Center; gear.VerticalContentAlignment = VerticalAlignment.Center; gear.HorizontalAlignment = HorizontalAlignment.Center;
+        // The console names the gear under it while it is hovered or focused.
+        var gearName = new TextBlock { Text = "Settings", FontSize = 15, Foreground = Brush("#E6E8EC"), Opacity = 0, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new(0, 0, 0, -22), Transitions = Fade() };
+        void ShowGearName() => gearName.Opacity = gear.IsFocused || gear.IsPointerOver ? 1 : 0;
+        gear.GotFocus += (_, _) => { _gearIcon.Opacity = 1; ShowGearName(); };
+        gear.LostFocus += (_, _) => { _gearIcon.Opacity = _page == "settings" ? 1 : .75; ShowGearName(); };
+        gear.PointerEntered += (_, _) => ShowGearName();
+        gear.PointerExited += (_, _) => ShowGearName();
+        var gearHost = new Grid(); gearHost.Children.Add(gear); gearHost.Children.Add(gearName);
+        _tabs.Add(gear);
+        _clock.FontSize = 34; _clock.FontWeight = FontWeight.Light; _clock.Margin = new(150, 0, 0, 0); _clock.Text = DateTime.Now.ToString("h:mm tt", System.Globalization.CultureInfo.InvariantCulture);
+        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 26, VerticalAlignment = VerticalAlignment.Center };
+        brand.Children.Add(_connection); brand.Children.Add(gearHost); brand.Children.Add(_clock);
         Grid.SetColumn(brand, 1); header.Children.Add(brand); layout.Children.Add(header);
         Grid.SetRow(_body, 1); layout.Children.Add(_body);
-        var footer = new Grid { ColumnDefinitions = new("*,Auto"), Margin = new(68, 12, 68, 20) };
+        // The button prompts are one overlay above every page, card and dialog, over a soft fade that keeps them readable.
+        var footer = new Grid { ColumnDefinitions = new("*,Auto"), VerticalAlignment = VerticalAlignment.Bottom, Margin = new(80, 0, 80, 36), Transitions = Fade(), IsHitTestVisible = false };
+        _footerBar = footer;
         footer.Children.Add(_hints);
-        var system = Button("☰   Control centre", ShowSystem, "nav");
-        system.FontSize = 17; system.MinHeight = 38; system.Padding = new(14, 4);
-        Grid.SetColumn(system, 1); footer.Children.Add(system); Grid.SetRow(footer, 2); layout.Children.Add(footer);
+        _pageShade = new Border { IsHitTestVisible = false, Opacity = 0, Height = 180, VerticalAlignment = VerticalAlignment.Bottom, Transitions = Fade(260), Background = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(.5, 0, RelativeUnit.Relative), EndPoint = new RelativePoint(.5, 1, RelativeUnit.Relative),
+            GradientStops = new GradientStops { new GradientStop(Color.Parse("#000B0C0F"), 0), new GradientStop(Color.Parse("#800B0C0F"), .4), new GradientStop(Color.Parse("#CC0B0C0F"), .7), new GradientStop(Color.Parse("#D90B0C0F"), 1) },
+        } };
+        var promptLayer = new Grid { IsHitTestVisible = false, ZIndex = 900 };
+        promptLayer.Children.Add(_pageShade); promptLayer.Children.Add(footer);
+        _scene.Children.Add(promptLayer);
         Content = new Viewbox { Stretch = Stretch.Uniform, Child = _scene };
         AddHandler(KeyDownEvent, OnInputKey, RoutingStrategies.Tunnel);
+        AddHandler(KeyUpEvent, (object? _, KeyEventArgs e) => _keysHeld.Remove(e.Key), RoutingStrategies.Tunnel);
+        AddHandler(PointerMovedEvent, (object? _, PointerEventArgs e) =>
+        {
+            // Only a real mouse movement wakes the prompts, not the pointer events Avalonia replays when the page moves under a still mouse.
+            var at = e.GetPosition(this);
+            if (Math.Abs(at.X - _lastPointer.X) + Math.Abs(at.Y - _lastPointer.Y) < 4) return;
+            _lastPointer = at; WakeHints();
+        }, RoutingStrategies.Tunnel);
         _inputTimer.Tick += (_, _) =>
         {
-            foreach (var action in _pad.Poll(IsActive)) Navigate(action);
+            foreach (var action in _pad.Poll(IsActive)) Input(action, 1);
             var status = _pad.Connected ? _pad.Name : "Keyboard ready";
             if (_inputStatus != status) { _inputStatus = status; _connection.Text = status.Length > 28 ? "Controller connected" : status; UpdateHints(); }
-            if (Environment.TickCount64 > _clockAt) { _clockAt = Environment.TickCount64 + 15000; _clock.Text = DateTime.Now.ToString("HH:mm"); }
+            if (Environment.TickCount64 > _clockAt) { _clockAt = Environment.TickCount64 + 15000; _clock.Text = DateTime.Now.ToString("h:mm tt", System.Globalization.CultureInfo.InvariantCulture); }
+            UpdateFooterVisibility(); if (_page == "settings") UpdateSettingsBar();
             RefreshAudioStatus();
             PublishSessionHealth();
         };
@@ -105,7 +151,7 @@ internal sealed partial class ConsoleWindow : Window
                 if (handoffResult.Activity is not null && handoffResult.ExitCode == 78)
                     Message("Could not launch activity", "The selected legacy backend cannot launch activities. Use a current native or upscaler backend.");
                 else if (handoffResult.ExitCode != 0)
-                    Message("Game session ended", $"{handoffResult.GameName} exited with code {handoffResult.ExitCode}.\nSession log: {handoffResult.LogFile}");
+                    ShowGameError(handoffResult.GameName, handoffResult.ExitCode, handoffResult.LogFile);
             }
             if (Environment.GetEnvironmentVariable("KYTYPS5_UI_SMOKE_DIR") is { } directory) await RunUiSmoke(directory);
             else if (Environment.GetEnvironmentVariable("KYTYPS5_POINTER_TEST_DIR") is { } pointerDirectory) await PreparePointerVerification(pointerDirectory);
@@ -116,6 +162,11 @@ internal sealed partial class ConsoleWindow : Window
             {
                 e.Cancel = true;
                 Confirm("A game is running", "Stop the game and close KytyPS5?", "Stop & exit", () => { StopGame(); _closing = true; Close(); });
+            }
+            else if (HasUnsaved && !_closing && _modal is null)
+            {
+                e.Cancel = true;
+                GuardUnsaved(() => { _closing = true; Close(); });
             }
         };
         UpscalerProfiles.Changed += OnUpscalerProfileChanged;
@@ -155,6 +206,7 @@ internal sealed partial class ConsoleWindow : Window
     private void Focus(Control? control)
     {
         var request = ++_focusSequence;
+        _focusTarget = control;
         if (control is null) return;
         if (!control.Focus(NavigationMethod.Directional))
             Dispatcher.UIThread.Post(() =>
@@ -177,20 +229,24 @@ internal sealed partial class ConsoleWindow : Window
     private void OpenPage(string page)
     {
         if (_modal is not null) return;
+        if (_page == "settings" && page != "settings" && HasUnsaved) { GuardUnsaved(() => OpenPage(page)); return; }
         if (_page != page) _audio.Sounds.Request(UiSound.Open);
+        _editRow = null; _backToGlobal = false;
+        var previousPage = _page;
         _page = page;
         SetActiveTab(Array.IndexOf(MainPages, page));
-        _odeScroll = null; _tributeBack = null; _tributeActions.Clear();
         if (page == "settings") ShowSettings(null);
         else if (page == "library") ShowLibrary();
-        else if (page == "tributes") ShowTributes();
         else ShowHome();
+        // The Library changes the selected game without touching the backdrop, so Home catches up (and fades) on return.
+        if (previousPage == "library" && page == "home") _ = UpdateArtwork();
         UpdateHints();
     }
 
     private void SetActiveTab(int index)
     {
         for (var i = 0; i < _tabs.Count; i++) _tabs[i].Classes.Set("active", i == index);
+        if (_gearIcon is not null) _gearIcon.Opacity = index == _tabs.Count - 1 ? 1 : .75;
     }
 
     private bool NavigateTabs(PadAction action, Control? first)
@@ -205,62 +261,56 @@ internal sealed partial class ConsoleWindow : Window
         return true;
     }
 
-    private void ShowHome()
+    private static StackPanel CardText(string title, string value)
     {
-        _page = "home"; _actions.Clear(); _tiles.Clear();
-        for (var i = 0; i < _tabs.Count; i++) _tabs[i].Classes.Set("active", i == 0);
-        _backdrop.Opacity = 1;
-        var page = new Grid { RowDefinitions = new("210,*,160"), Margin = new(68, 8, 68, 0) };
-        var rail = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20, Margin = new(0, 4, 0, 10) };
-        for (var i = 0; i < _games.Count; i++)
+        var detail = Text(value, 13, "#A9B3C2"); detail.TextWrapping = TextWrapping.NoWrap; detail.TextTrimming = TextTrimming.CharacterEllipsis;
+        var stack = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(Text(title, 16, weight: FontWeight.SemiBold)); stack.Children.Add(detail);
+        return stack;
+    }
+
+    private static Avalonia.Controls.Shapes.Path Cup(string color)
+    {
+        var tint = Color.Parse(color);
+        Color Mix(double amount) => Color.FromArgb(tint.A, (byte)(tint.R + (255 - tint.R) * amount), (byte)(tint.G + (255 - tint.G) * amount), (byte)(tint.B + (255 - tint.B) * amount));
+        return new()
         {
-            var index = i;
-            var tile = MakeTile(_games[i], 164, false, () => SelectGame(index));
-            _tiles.Add(tile); rail.Children.Add(tile); tile.Classes.Set("selected", i == _selected);
-            tile.GotFocus += (_, _) => { if (_selected != index) SelectGame(index, false); };
-        }
-        var add = Button("+", () => BrowseFolder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), AddFolder), "tile");
-        add.Width = 100; add.Height = 164; add.FontSize = 42; rail.Children.Add(add); _tiles.Add(add);
-        var railScroll = new ScrollViewer { Content = rail, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Hidden,
-            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
-        page.Children.Add(railScroll);
-        var hero = new StackPanel { Spacing = 19, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 940, HorizontalAlignment = HorizontalAlignment.Left };
-        hero.Children.Add(Text(Selected is null ? "WELCOME TO KYTYPS5" : "PS5  /  " + Selected.TitleId, 16, "#A9BDD4", FontWeight.SemiBold));
-        hero.Children.Add(Text(Selected?.Name ?? "Your games. Your console.", 58, weight: FontWeight.Light));
-        hero.Children.Add(Text(Selected is null ? "Add your game folders to get started." : $"Version {Selected.Version}   •   Native PS5 runtime", 20, "#BEC9D7"));
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Margin = new(0, 12, 0, 0) };
-        var play = Button(_gameProcess is null ? "▶   Play game" : "Game running", Launch, "primary");
-        play.Width = 300; play.Height = 66; play.IsEnabled = Selected is not null && _gameProcess is null && !_launching;
-        var options = Button("Game settings", () => ShowSettings(Selected), "nav");
-        options.Width = 240; options.Height = 66; options.IsEnabled = Selected is not null;
-        buttons.Children.Add(play); buttons.Children.Add(options); _actions.Add(play); _actions.Add(options);
-        if (Selected is { SupportsActivityLaunch: true } activityGame)
+            Data = Geometry.Parse("M4,1 L12,1 L12,6 C12,8.6 10.2,10.2 8.7,10.7 L8.7,13 L10.8,13.6 L10.8,15 L5.2,15 L5.2,13.6 L7.3,13 L7.3,10.7 C5.8,10.2 4,8.6 4,6 Z M4,2.4 L2,2.4 C2,5.2 2.8,6.5 4.3,7.3 L4.1,6 C3.4,5.5 3.3,4.7 3.3,3.7 L4,3.7 Z M12,2.4 L14,2.4 C14,5.2 13.2,6.5 11.7,7.3 L11.9,6 C12.6,5.5 12.7,4.7 12.7,3.7 L12,3.7 Z"),
+            Fill = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative), EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
+                GradientStops = new GradientStops { new GradientStop(Mix(.55), 0), new GradientStop(tint, .6), new GradientStop(tint, 1) },
+            },
+            Width = 14, Height = 14, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center,
+        };
+    }
+
+    /// <summary>The "···" menu on Home: a small card beside the button with the secondary actions for the selected game.</summary>
+    private void ShowGameMenu()
+    {
+        if (Selected is not { } game) return;
+        _audio.Sounds.Request(UiSound.Open);
+        if (_modal is null) _returnFocus = FocusManager?.GetFocusedElement() as Control;
+        else _scene.Children.Remove(_modal);
+        _modalRows.Clear(); _editor = null;
+        var stack = new StackPanel { Spacing = 2 };
+        void Item(string label, Action action)
         {
-            var activity = Button("Launch activity…", () => ShowActivities(activityGame), "nav");
-            activity.Width = 240; activity.Height = 66;
-            activity.IsEnabled = _gameProcess is null && !_launching;
-            buttons.Children.Add(activity); _actions.Add(activity);
+            var item = Button(label, action, "menuItem");
+            _modalRows.Add([item]); stack.Children.Add(item);
         }
-        _homePrimaryActionCount = _actions.Count;
-        hero.Children.Add(buttons); Grid.SetRow(hero, 1); page.Children.Add(hero);
-        var quick = new Grid { ColumnDefinitions = new("*,*,*"), ColumnSpacing = 18, Margin = new(0, 24, 0, 8) };
-        var values = Selected is { } game ? KytyBridge.Load(game.TitleId, game.Path) : KytyBridge.Load(null, null);
-        var quickData = new[] {
-            ("01", "Upscaling", ChoiceLabel("upscaler", values["upscaler"]) + "  ·  " + ChoiceLabel("upscale_preset", values["upscale_preset"]), "Upscaling"),
-            ("02", "Frame generation", FrameGenerationSummary(values).Detail, FrameGenerationSummary(values).Group),
-            ("03", "Screen & video", values["resolution"] + "  ·  " + values["vblank"] + " Hz", "Display") };
-        for (var i = 0; i < quickData.Length; i++)
-        {
-            var (number, title, value, group) = quickData[i];
-            var stack = new StackPanel { Spacing = 7 };
-            stack.Children.Add(Text(number + "  /  " + title.ToUpperInvariant(), 14, "#A5B6CA"));
-            stack.Children.Add(Text(value, 23));
-            var card = Button("", () => ShowSettings(Selected, group)); card.Content = stack; card.Background = Brush("#B3182130");
-            quick.Children.Add(card); Grid.SetColumn(card, i); _actions.Add(card);
-        }
-        Grid.SetRow(quick, 2); page.Children.Add(quick); _body.Content = page;
-        if (_games.Count > 0) Focus(_tiles[_selected]); else Focus(add);
-        UpdateHints();
+        Item("Game settings", () => { CloseModal(); ShowSettings(game); });
+        if (game.SupportsActivityLaunch && _gameProcess is null && !_launching) Item("Launch activity…", () => { CloseModal(); ShowActivities(game); });
+        if (TrophyStore.Has(game)) Item("Trophies", () => { CloseModal(); ShowTrophies(game); });
+        // The card opens right beside the "···" button, like the console's own mini menu.
+        var anchor = _moreButton?.TranslatePoint(new Point(0, 0), _scene) ?? new Point(430, 690);
+        var width = _moreButton?.Bounds.Width ?? 60;
+        _modal = new Border { Background = Brush("#EB1D1F25"), CornerRadius = new(8), Padding = new(3), Width = 470,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new(anchor.X + width + 12, anchor.Y - 4, 0, 0), Child = stack };
+        _modal.Opacity = 0; _modal.Transitions = Fade(150);
+        _scene.Children.Add(_modal); _modalBack = CloseModal; UpdateHints();
+        var shown = _modal; Dispatcher.UIThread.Post(() => shown.Opacity = 1, DispatcherPriority.Background);
+        Focus(_modalRows[0][0]);
     }
 
     private Button MakeTile(Game game, double size, bool label, Action action)
@@ -283,38 +333,20 @@ internal sealed partial class ConsoleWindow : Window
         return button;
     }
 
-    private void ShowLibrary()
-    {
-        _page = "library"; _tiles.Clear(); _actions.Clear(); _backdrop.Opacity = .2;
-        for (var i = 0; i < _tabs.Count; i++) _tabs[i].Classes.Set("active", i == 1);
-        var page = new Grid { RowDefinitions = new("90,*"), Margin = new(68, 10, 68, 0) };
-        var heading = new Grid { ColumnDefinitions = new("*,Auto") };
-        heading.Children.Add(Text($"Game library   /   {_games.Count}", 37, weight: FontWeight.Light));
-        var add = Button("+  Add games", () => BrowseFolder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), AddFolder));
-        Grid.SetColumn(add, 1); heading.Children.Add(add); page.Children.Add(heading); _actions.Add(add);
-        var grid = new Avalonia.Controls.Primitives.UniformGrid { Columns = 6, VerticalAlignment = VerticalAlignment.Top };
-        for (var i = 0; i < _games.Count; i++)
-        {
-            var index = i;
-            var tile = MakeTile(_games[i], 216, true, () => { _selected = index; OpenPage("home"); _ = UpdateArtwork(); });
-            tile.Height = 270; tile.Margin = new(0, 0, 18, 20); _tiles.Add(tile); grid.Children.Add(tile);
-            tile.GotFocus += (_, _) =>
-            {
-                if (_selected == index) return;
-                _selected = index; _preferences.LastGame = Selected?.Path ?? ""; _ = UpdateArtwork();
-            };
-        }
-        var scroll = new ScrollViewer { Content = grid }; Grid.SetRow(scroll, 1); page.Children.Add(scroll);
-        _body.Content = page; Focus(_tiles.ElementAtOrDefault(_selected) ?? add); UpdateHints();
-    }
+    /// <summary>The strip tile that is currently selected: a game, or the Game Library tile at the end.</summary>
+    private Button? CurrentHomeTile => _tiles.ElementAtOrDefault(_homeOnLibrary ? _games.Count : _selected);
 
     private void SelectGame(int index, bool rebuild = true)
     {
+        if (_page == "home" && (index != _selected || _homeOnLibrary)) _homeSlideFrom = _homeOnLibrary ? _games.Count : _selected;
+        _homeOnLibrary = false;
         _selected = Math.Clamp(index, 0, Math.Max(0, _games.Count - 1));
         _preferences.LastGame = Selected?.Path ?? "";
         if (rebuild) ShowHome();
         else Dispatcher.UIThread.Post(() => ShowHome());
+        if (_page == "home" && index != _selected) _homeSlideFrom = _selected;
         _ = UpdateArtwork();
+        if (_page == "home" && index != _selected) _homeSlideFrom = _selected;
     }
 
     private async Task UpdateArtwork()
@@ -327,9 +359,23 @@ internal sealed partial class ConsoleWindow : Window
             catch (Exception e) when (e is IOException or ArgumentException or NotSupportedException) { return null; }
         });
         if (generation != _artGeneration) { bitmap?.Dispose(); return; }
-        _backdrop.Source = bitmap;
-        _backgroundBitmap?.Dispose(); _backgroundBitmap = bitmap;
+        if (_pendingBitmap is not null) { if (!ReferenceEquals(_pendingBitmap, _backgroundBitmap)) _pendingBitmap.Dispose(); _pendingBitmap = null; }
+        if (bitmap is null || _backgroundBitmap is null || _page != "home")
+        {
+            var old = _backgroundBitmap;
+            _backdropIn.Source = null; _backdropIn.Opacity = 0;
+            _backdrop.Source = bitmap; _backgroundBitmap = bitmap; old?.Dispose();
+            PlayMusic(); return;
+        }
+        // On Home the new artwork fades in over the old one.
+        _pendingBitmap = bitmap; _backdropIn.Source = bitmap; _backdropIn.Opacity = 1;
         PlayMusic();
+        await Task.Delay(500);
+        if (generation != _artGeneration || !ReferenceEquals(_pendingBitmap, bitmap)) return;
+        var previous = _backgroundBitmap;
+        _backdrop.Source = bitmap; _backgroundBitmap = bitmap; _pendingBitmap = null;
+        _backdropIn.Opacity = 0;
+        previous?.Dispose();
     }
 
     private async void AddFolder(string folder)
@@ -341,20 +387,48 @@ internal sealed partial class ConsoleWindow : Window
 
     private void UpdateHints()
     {
+        _hintsUntil = Environment.TickCount64 + 4000;   // a new page or dialog shows its prompts for a moment
+        if (_page == "settings") RefreshSettingsHints();
         var pad = _pad.Connected;
-        if (_modal is null && _page is "ode" or "tributes")
+        string ok = _pad.AcceptLabel, back = _pad.BackLabel, prev = _pad.PreviousLabel, next = _pad.NextLabel;
+        // Home shows no footer, like the console home screen; every other page keeps its hints.
+        UpdateFooterVisibility();
+        if (_page != "home") { if (_page is not ("trophies" or "library" or "settings")) RemoveHomeHost(); ApplyHomeShade(false, 0); }
+        if (_topBar is not null && _page != "home") { var covered = _page is "trophies" or "library" or "settings"; _topBar.Opacity = covered ? 0 : 1; _topBar.IsHitTestVisible = !covered; }
+        _hints.Children.Clear();
+        if (_modal is not null) FillHints(_hints, ("dpad", "Navigate"), ("accept", "Select"), ("back", "Back"));
+        else if (_page == "library")
         {
-            _hints.Text = _page == "ode"
-                ? (pad ? "↑ ↓  Scroll ode       ← →  Actions       ✕  Select       ○  Back" : "↑ ↓  Scroll ode       ← →  Actions       Enter  Select       Esc  Back")
-                : (pad ? "D-pad  Navigate       ✕  Read tribute       ○  Back" : "Arrows  Navigate       Enter  Read tribute       Esc  Back");
-            return;
+            if (_librarySearching) FillHints(_hints, ("dpad", "Navigate"), ("accept", "Type"), ("prev", "Delete"), ("back", "Cancel"));
+            else FillHints(_hints, ("accept", "Play"), ("settings", "Game Settings"), ("options", "Options"), ("back", "Back"));
         }
-        _hints.Text = _modal is not null
-            ? (pad ? "D-pad  Navigate       ✕  Select       ○  Back" : "Arrows  Navigate       Enter  Select       Esc  Back")
-            : _page == "settings"
-                ? (pad ? "D-pad  Navigate       ◀ ▶  Change       ✕  Select       ○  Back       L1 / R1  Category" : "Arrows  Navigate / change       Enter  Select       Esc  Back       Q / E  Category")
-                : (pad ? "✕  Play / select       △  Game settings       □  Library       L1 / R1  Page       Select + Start  Control centre"
-                    : "Enter  Play / select       F3  Game settings       F4  Library       Q / E  Page       F10  Control centre");
+        else if (_page == "trophies") FillHints(_hints, ("updown", "Scroll"), ("prev+next", "Jump"), ("left", "Sort"), ("accept", "Details"), ("back", "Back"));
+        else if (_page == "home") FillHints(_hints, ("dpad", "Navigate"), ("accept", "Select"), ("options", "Options"), ("settings", "Settings"), ("library", "Library"));
+        else if (_page != "settings") FillHints(_hints, ("dpad", "Navigate"), ("accept", "Select"), ("back", "Back"));
+    }
+
+    private PadAction _lastInput; private int _lastInputSource; private long _lastInputAt;
+
+    /// <summary>Every button press arrives here, from the controller (1) or the keyboard (2).</summary>
+    private void Input(PadAction action, int source)
+    {
+        var now = Environment.TickCount64;
+        // Some setups, Steam Input's desktop layout for one, send a single press twice: as a controller button and as an arrow key.
+        // The second copy, from the other source and a moment later, is dropped so one press never moves twice.
+        if (action == _lastInput && source != _lastInputSource && now - _lastInputAt < 120) return;
+        _lastInput = action; _lastInputSource = source; _lastInputAt = now;
+        Navigate(action);
+    }
+
+    // Slows a held key down to a steady repeat, as the controller does. Without this the system's own key repeat skips whole rows.
+    private readonly Dictionary<Key, (long Start, long Last)> _keysHeld = [];
+
+    private bool KeyRepeatAllowed(Key key, bool directional)
+    {
+        var now = Environment.TickCount64;
+        if (!_keysHeld.TryGetValue(key, out var held)) { _keysHeld[key] = (now, now); return true; }
+        if (!directional || now - held.Start < 500 || now - held.Last < 170) return false;
+        _keysHeld[key] = (held.Start, now); return true;
     }
 
     private void OnInputKey(object? sender, KeyEventArgs e)
@@ -362,33 +436,119 @@ internal sealed partial class ConsoleWindow : Window
         if (e.Key == Key.F11) { WindowState = WindowState == WindowState.FullScreen ? WindowState.Maximized : WindowState.FullScreen; e.Handled = true; return; }
         var action = e.Key switch { Key.Up => PadAction.Up, Key.Down => PadAction.Down, Key.Left => PadAction.Left, Key.Right => PadAction.Right,
             Key.Enter => PadAction.Accept, Key.Escape => PadAction.Back, Key.F3 => PadAction.Settings,
-            Key.F4 => PadAction.Library, Key.Q => PadAction.Previous, Key.E => PadAction.Next, Key.F10 => PadAction.Menu, _ => (PadAction?)null };
+            Key.F4 => PadAction.Library, Key.Q => PadAction.Previous, Key.E => PadAction.Next, Key.F10 => PadAction.Menu, Key.O => PadAction.Options, _ => (PadAction?)null };
         if (_editor is not null && FocusManager?.GetFocusedElement() == _editor && e.Key != Key.Escape) return;
-        if (action is { } input) { Navigate(input); e.Handled = true; }
+        if (action is { } input)
+        {
+            e.Handled = true;
+            if (KeyRepeatAllowed(e.Key, input is PadAction.Up or PadAction.Down or PadAction.Left or PadAction.Right)) Input(input, 2);
+        }
     }
 
+    private long _hintsUntil, _statusUntil;
+    private Point _lastPointer;
+    // Two separate options, kept as marker files so the preferences file is untouched. Outside Settings the prompts are off unless turned on;
+    // the Settings page's own prompts are on unless turned off.
+    private static string PromptsOnFile => System.IO.Path.Combine(Preferences.Root, "button-prompts-on");
+    private static string SettingsPromptsOffFile => System.IO.Path.Combine(Preferences.Root, "settings-button-prompts-off");
+    private bool ButtonPrompts { get; set; } = File.Exists(PromptsOnFile);
+    private bool SettingsPrompts { get; set; } = !File.Exists(SettingsPromptsOffFile);
+    private static void SetMarker(string path, bool present)
+    {
+        try { if (!present) File.Delete(path); else { Directory.CreateDirectory(Preferences.Root); File.WriteAllText(path, ""); } } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+    private void SetButtonPrompts(bool on) { ButtonPrompts = on; SetMarker(PromptsOnFile, on); UpdateFooterVisibility(); }
+    private void SetSettingsPrompts(bool on) { SettingsPrompts = on; SetMarker(SettingsPromptsOffFile, !on); UpdateFooterVisibility(); }
+    private string _lastStatus = "";
+    private Border? _footerShade, _pageShade;
+
+    /// <summary>Settings shows its key hints only while the player is using the pad or keyboard, then fades them out.</summary>
+    private void WakeHints(bool scroll = false)
+    {
+        _hintsUntil = Environment.TickCount64 + 4000;
+        if (scroll) _scrollUntil = Environment.TickCount64 + 1600;
+        UpdateFooterVisibility();
+    }
+
+    private void UpdateFooterVisibility()
+    {
+        if (_footerBar is null) return;
+        var now = Environment.TickCount64;
+        if (_saveStatus.Text != _lastStatus)
+        {
+            _lastStatus = _saveStatus.Text ?? ""; // a message such as "Settings saved" stays for a few seconds; only pending changes stay pinned
+            if (_lastStatus.Length > 0 && _lastStatus != "Unsaved changes") _statusUntil = now + 4000;
+        }
+        var idle = !(_page == "settings" && _modal is null && HasUnsaved) && now > _hintsUntil;
+        var show = !idle;
+        var settings = _page == "settings";
+        var ownPage = settings && _modal is null;   // the Settings page draws its own prompts, which stay on
+        var prompts = show && !ownPage && ButtonPrompts && _modalKey is null;   // a card that draws its own prompts (the trophy card) hides the overlay
+        if (_pageShade is not null) _pageShade.Opacity = prompts ? 1 : 0;
+        _footerBar.Opacity = prompts ? 1 : 0; _footerBar.IsHitTestVisible = false;
+        if (_footerShade is not null) _footerShade.Opacity = settings && (show || HasUnsaved || now < _statusUntil) ? 1 : 0;
+        if (ownPage)
+        {
+            var fade = show ? 1 : 0; _settingsSub.Opacity = fade; _settingsHints.Opacity = SettingsPrompts ? fade : 0;
+            _saveStatus.Opacity = HasUnsaved || now < _statusUntil ? 1 : 0;
+        }
+    }
+
+    private Control? _focusTarget;
+
+    /// <summary>A direction that goes nowhere (the edge of a list, the first or last tab) plays the console's "cannot move" sound.</summary>
     private void Navigate(PadAction action)
     {
+        var directional = action is PadAction.Up or PadAction.Down or PadAction.Left or PadAction.Right;
+        if (!directional) { NavigateCore(action); return; }
+        using var edgeSound = _audio.Sounds.Operation();
+        var before = FocusManager?.GetFocusedElement();
+        var page = _page; var modal = _modal; var editing = _editRow;
+        _focusTarget = null;
+        NavigateCore(action);
+        var moved = _focusTarget is not null && !ReferenceEquals(_focusTarget, before) || !ReferenceEquals(FocusManager?.GetFocusedElement(), before);
+        if (!moved && !_launching && _gameProcess is null && _editor is null && editing is null && _editRow is null &&
+            _page == page && ReferenceEquals(_modal, modal))
+            _audio.Sounds.Request(UiSound.Blocked);
+    }
+
+    private void NavigateCore(PadAction action)
+    {
+        WakeHints(true);
         using var soundOperation = _audio.Sounds.Operation();
         if (_launching) return;
         if (action == PadAction.Back) _audio.Sounds.Request(UiSound.Back);
         if (action is PadAction.Previous or PadAction.Next && _editor is null)
             _audio.Sounds.Request(action == PadAction.Previous ? UiSound.Previous : UiSound.Next);
         if (_modal is not null) { NavigateModal(action); return; }
+        if (action == PadAction.Options && _page != "library")
+        {
+            if (_page == "home" && !_homeOnLibrary && Selected is not null) ShowGameOptions(_selected, _tiles.ElementAtOrDefault(_selected) ?? FocusManager?.GetFocusedElement() as Control ?? _topBar!);
+            return;
+        }
+        if (_editRow is not null && _page == "settings") { NavigateEdit(action); return; }
         if (_gameProcess is not null && action is not PadAction.Menu) return;
-        if (action == PadAction.Menu) { ShowSystem(); return; }
+        if (_page == "trophies" && action != PadAction.Menu) { NavigateTrophies(action); return; }
+        if (_page == "library" && action != PadAction.Menu) { NavigateLibrary(action); return; }
+        if (action == PadAction.Menu) { if (_page == "settings") GuardUnsaved(ShowSystem); else ShowSystem(); return; }
+        if (_page == "settings" && action is PadAction.Library or PadAction.Settings)
+        {
+            // On this page X saves what has been changed and Y discards it. Nothing is written until then.
+            if (action == PadAction.Library) { if (SavePending() && _page == "settings") RefreshSettingsFocus(); }
+            else AskDiscard();
+            return;
+        }
         if (action == PadAction.Settings && Selected is not null) { ShowSettings(Selected); return; }
         if (action == PadAction.Library) { OpenPage("library"); return; }
         if (_page == "settings") { NavigateSettings(action); return; }
         var focus = FocusManager?.GetFocusedElement() as Button;
-        if (_page is "ode" or "tributes") { NavigateTributes(action); return; }
         if (action is PadAction.Previous or PadAction.Next)
         {
             var index = Array.IndexOf(MainPages, _page);
             OpenPage(MainPages[Math.Clamp(index + (action == PadAction.Next ? 1 : -1), 0, MainPages.Length - 1)]); return;
         }
         if (action == PadAction.Back) { OpenPage("home"); return; }
-        if (NavigateTabs(action, _tiles.ElementAtOrDefault(_selected) ?? _actions.FirstOrDefault())) return;
+        if (NavigateTabs(action, CurrentHomeTile ?? _actions.FirstOrDefault())) return;
         var tile = _tiles.IndexOf(focus!);
         if (tile >= 0)
         {
@@ -411,8 +571,16 @@ internal sealed partial class ConsoleWindow : Window
         }
         var item = _actions.IndexOf(focus!);
         if (action == PadAction.Accept) focus?.RaiseEvent(new RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
-        else if (action == PadAction.Up) Focus(_page == "home" && item >= _homePrimaryActionCount ? _actions[0] : _tiles.ElementAtOrDefault(_selected) ?? _tabs[0]);
-        else if (action == PadAction.Down) Focus(_actions.ElementAtOrDefault(_page == "home" ? _homePrimaryActionCount : 0));
+        else if (_page == "home" && item >= 0 && item < _homeRows.Count)
+        {
+            // Home has rows (buttons, cards, trophies); Up/Down move between rows and Left/Right stay inside one.
+            var row = _homeRows[item]; var first = _homeRows.IndexOf(row); var count = _homeRows.Count(r => r == row);
+            if (action == PadAction.Up) Focus(row == 0 ? CurrentHomeTile ?? _tabs[0] : _actions[_homeRows.IndexOf(row - 1)]);
+            else if (action == PadAction.Down) { var next = _homeRows.IndexOf(row + 1); if (next >= 0) Focus(_actions[next]); }
+            else if (action is PadAction.Left or PadAction.Right) Focus(_actions[first + Math.Clamp(item - first + (action == PadAction.Right ? 1 : -1), 0, count - 1)]);
+        }
+        else if (action == PadAction.Up) Focus(CurrentHomeTile ?? _tabs[0]);
+        else if (action == PadAction.Down) Focus(_actions.ElementAtOrDefault(0));
         else if (action is PadAction.Left or PadAction.Right && _actions.Count > 0) Focus(_actions[Math.Clamp(item + (action == PadAction.Right ? 1 : -1), 0, _actions.Count - 1)]);
     }
 
@@ -488,7 +656,7 @@ internal sealed partial class ConsoleWindow : Window
             _audio.Resume(); OpenPage("home"); Activate(); PlayMusic();
             if (activity is not null && code == 78)
                 Message("Could not launch activity", "The selected legacy backend cannot launch activities. Use a current native or upscaler backend.");
-            else if (code != 0) Message("Game session ended", $"{game.Name} exited with code {code}.\nSession log: {_logFile}");
+            else if (code != 0) ShowGameError(game.Name, code, _logFile);
         }
         catch (Exception e)
         {
@@ -527,9 +695,9 @@ internal sealed partial class ConsoleWindow : Window
     {
         if (_gameProcess is not null || _launching || _closing) return;
         var source = MusicLibrary.Resolve(_preferences.Audio);
-        var preview = _preferences.PlayTitleMusic && Selected is { } game ? System.IO.Path.Combine(game.Folder, "sce_sys", "snd0.at9") : null;
+        var preview = !_preferences.GameMusicOff && Selected is { } game ? System.IO.Path.Combine(game.Folder, "sce_sys", "snd0.at9") : null;
         var usePreview = preview is not null && File.Exists(preview);
-        _audio.Configure(_preferences.Audio, usePreview ? _preferences.MusicVolume / 100f : 1);
+        _audio.Configure(_preferences.Audio, _preferences.GameMusicVolume / 100f, usePreview);
         if (_preferences.Audio.MusicEnabled) _ = _audio.SelectMusicAsync(usePreview ? preview : source);
     }
 }

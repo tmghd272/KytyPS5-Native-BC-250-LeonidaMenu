@@ -1615,6 +1615,51 @@ static double NowSeconds() {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// apr-io-stats-v1: KYTY_LOG_APR_IO=1 prints "[apr-io]" every 2 s with what the APR workers read in that time.
+static bool AprIoStatsOn() {
+	static const bool on = [] { const char* v = std::getenv("KYTY_LOG_APR_IO"); return v != nullptr && v[0] == '1'; }();
+	return on;
+}
+
+static void AprIoNote(uint64_t bytes, double seconds, bool archive) {
+	static std::atomic<uint64_t> reads {0}, total_bytes {0}, total_us {0}, max_us {0}, slow {0}, arch {0}, arch_us {0};
+	static std::atomic<double>   last {0.0};
+	const uint64_t us = static_cast<uint64_t>(seconds * 1e6);
+	reads.fetch_add(1, std::memory_order_relaxed);
+	total_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	total_us.fetch_add(us, std::memory_order_relaxed);
+	if (us > 10000) {
+		slow.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (archive) {
+		arch.fetch_add(1, std::memory_order_relaxed);
+		arch_us.fetch_add(us, std::memory_order_relaxed);
+	}
+	for (uint64_t m = max_us.load(std::memory_order_relaxed); us > m && !max_us.compare_exchange_weak(m, us, std::memory_order_relaxed);) {
+	}
+	const double now = NowSeconds();
+	double       was = last.load(std::memory_order_relaxed);
+	if (was == 0.0) {
+		last.compare_exchange_strong(was, now);
+		return;
+	}
+	if (now - was < 2.0 || !last.compare_exchange_strong(was, now)) {
+		return;
+	}
+	const uint64_t n  = reads.exchange(0), b = total_bytes.exchange(0), t = total_us.exchange(0), mx = max_us.exchange(0),
+	               sl = slow.exchange(0), ar = arch.exchange(0), at = arch_us.exchange(0);
+	if (n == 0) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "[apr-io] %.1fs: %llu reads, %.1f MB (%.1f MB/s), avg %.2f ms, max %.1f ms, >10ms: %llu, archive reads: %llu (avg %.2f ms), "
+	             "worker busy %.2f s\n",
+	             now - was, static_cast<unsigned long long>(n), static_cast<double>(b) / 1048576.0,
+	             static_cast<double>(b) / 1048576.0 / (now - was), static_cast<double>(t) / n / 1000.0, static_cast<double>(mx) / 1000.0,
+	             static_cast<unsigned long long>(sl), static_cast<unsigned long long>(ar), ar != 0 ? static_cast<double>(at) / ar / 1000.0 : 0.0,
+	             static_cast<double>(t) / 1e6);
+}
+
 // KYTY_AMM_STATS=1 also prints "[u1-stats]" every 10 s from the AMM worker: submit-to-complete latency of the AMM and
 // APR queues, the time of one map record, map records per AMM submit and per run (a run: map records executed one
 // after another with no wait, write or event record between them, the unit U1 batches), the GEM_VA ioctls and
@@ -2444,10 +2489,14 @@ private:
 			const auto* host_file = piece.s->reads[piece.read].host_file;
 			lock.unlock();
 			uint64_t  bytes_read = 0;
+			const double io_t0   = AprIoStatsOn() ? NowSeconds() : 0.0;
 			const int result     = host_file != nullptr
 			                           ? ReadHostFileToGuest(r.file_id, host_file->path, r.file_offset + piece.offset,
 			                                                 r.destination + piece.offset, piece.size, &bytes_read)
 			                           : LibKernel::KERNEL_ERROR_ENOENT;
+			if (io_t0 != 0.0 && host_file != nullptr) {
+				AprIoNote(bytes_read, NowSeconds() - io_t0, Common::IsArchivePath(host_file->path));
+			}
 			lock.lock();
 			PieceDone(piece, result, bytes_read);
 			if (!m_mapper) {

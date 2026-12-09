@@ -1,8 +1,11 @@
 {
-  "upscaler": "hlx_dlss_e",
-  "upscale_preset": "performance",
+  "upscaler": "game",
+  "upscale_preset": "quality",
   "upscale_output": "3840x2160",
-  "framegen": "fsr3",
-  "present": "Fifo",
-  "nativeRt": "1"
+  "resolution": "2560x1440",
+  "framegen": "off",
+  "present": "Mailbox",
+  "nativeRt": "1",
+  "tuning:KYTY_NATIVE_GPU_VA_DEFER": "1",
+  "extraEnvironment": "KYTY_AUDIO_LATENCY_MS=300"
 }

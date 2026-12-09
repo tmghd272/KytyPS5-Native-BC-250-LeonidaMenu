@@ -99,8 +99,10 @@ def main():
     for f in sorted((REPO / 'beta/title-defaults').glob('*.json')):
         put(f, APPDIR / 'title-defaults' / f.name, 0o644)
 
-    for name in ('README.md', 'CHANGELOG.md', 'RELEASE-NOTES.md', 'VALIDATION-0.1.1.md'):
+    for name in ('README.md', 'CHANGELOG.md'):
         put(REPO / name, APPDIR / name, 0o644)
+    for name in ('RELEASE-NOTES.md', 'VALIDATION-0.1.1.md'):
+        put(REPO / 'docs/release' / name, APPDIR / 'docs/release' / name, 0o644)
     (APPDIR / 'VERSION').write_text(VERSION + '\n')
 
     m = json.loads((APPDIR / 'BUILD-MANIFEST.json').read_text())

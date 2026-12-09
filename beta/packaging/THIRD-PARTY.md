@@ -45,7 +45,7 @@ https://github.com/eugeniosegala/MAKO/tree/render-v4.6.0
 
 The candidate includes no games, console firmware, user saves, DLSS models
 or commercial Lossless Scaling DLLs. The exact-source review for several
-inherited and reference executables remains pending. See SOURCE-PROVENANCE.md.
+inherited and reference executables remains pending. See docs/release/SOURCE-PROVENANCE.md.
 
 NVIDIA NGX SDK headers are excluded from the public repository and source
 releases. They must be obtained separately under suitable NVIDIA terms to
@@ -56,4 +56,4 @@ License. See LiberationSerif-OFL.txt for the copyright and license terms.
 
 ZArchive (Exzap, MIT-0), Zstandard (BSD-3-Clause as used here), and LZ4
 (BSD-2-Clause library) implement direct archive access. Their pinned revisions
-and local patches are listed in SOURCE-PROVENANCE.md.
+and local patches are listed in docs/release/SOURCE-PROVENANCE.md.

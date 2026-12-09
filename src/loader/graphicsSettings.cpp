@@ -287,14 +287,10 @@ std::string FormatRawValue(const RuntimeSetting& st, double val) {
 
 std::string FormatValue(const RuntimeSetting& st, bool has_val, double val) {
 	if (!has_val) {
-		if (st.original_known) return FormatRawValue(st, st.original_value) + " (Default)";
+		if (st.original_known) return FormatRawValue(st, st.original_value);
 		return "Unchanged";
 	}
-	std::string raw = FormatRawValue(st, val);
-	if (st.original_known && ValuesEqual(st, val, st.original_value)) {
-		raw += " (Default)";
-	}
-	return raw;
+	return FormatRawValue(st, val);
 }
 
 double ClampSettingValue(const RuntimeSetting& st, double v) {
@@ -1994,6 +1990,14 @@ MenuSnapshot Snapshot() {
 		snap.settings.push_back(std::move(v));
 	}
 	return snap;
+}
+
+void RestoreStaged(const std::string& id, bool has_override, double value) {
+	std::scoped_lock lock(g_mutex);
+	if (auto* st = FindSetting(g_state, id)) {
+		st->staged_has_override = has_override;
+		st->staged_value        = value;
+	}
 }
 
 bool StageStep(const std::string& id, int delta) {

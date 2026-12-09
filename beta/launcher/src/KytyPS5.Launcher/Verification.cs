@@ -61,7 +61,7 @@ internal static class Verification
             KytyBridge.Save(game.TitleId, eboot, new Dictionary<string, string> { ["KYTY_NATIVE_GPU_PM4_MODE"] = "upstream", ["upscaler"] = "hlx_fsr4", ["upscale_preset"] = "quality", ["upscale_output"] = "3840x2160" });
             var loaded = KytyBridge.Load(game.TitleId, eboot);
             Check(loaded["fg_mode"] == "adaptive" && loaded["futureKey"] == "keep" && loaded["upscaler"] == "hlx_fsr4", "Global inheritance, per-game overrides and unknown values");
-            Check(KytyBridge.ProfileFile(game.TitleId, eboot) != KytyBridge.ProfileFile(game.TitleId, Path.Combine(root, "other/eboot.bin")), "Separate profiles for separate installs");
+            Check(KytyBridge.ProfileFile(game.TitleId, eboot) == KytyBridge.ProfileFile(game.TitleId, Path.Combine(root, "other/eboot.bin")), "Profiles follow the title ID, so a moved or renamed game keeps its settings");
             Directory.CreateDirectory(Path.Combine(testBundle, "title-defaults"));
             var titleDefaults = Path.Combine(testBundle, "title-defaults", game.TitleId + ".json");
             File.WriteAllText(titleDefaults, """{"framegen":"fsr3","upscale_preset":"performance","upscaler":"game"}""");

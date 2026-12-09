@@ -1,8 +1,79 @@
 # KytyPS5-Native-BC-250-LeonidaMenu
 
-A fork of the KytyPS5 Native BC-250 emulator for the AMD BC-250 on Linux. It adds a loader for the Leonida in-game mod menu and a handful of fixes we needed to get GTA VI (`PPSA38500`) running well on the BC-250: streaming, audio, and controller input.
+A fork of KytyPS5 Native for the **AMD BC-250 on Linux**, built to run **GTA VI (`PPSA38500`)** well. On top of the emulator it adds a controller-first launcher with a PS5-style interface, a tabbed in-game menu, and a loader for the **Leonida** in-game mod menu.
 
-The emulator itself is the work of the projects listed under [Credits](#credits). What this repo adds is small and mostly lives in `src/loader/modMenu.cpp` plus a few edits to the audio, memory and input code. The original README is kept below the credits for installation and launcher documentation.
+The emulator itself is the work of the projects listed under [Credits and licence](#credits-and-licence). This repo adds the BC-250 fixes, the launcher and menu work, and the mod menu loader.
+
+## What is in this repo
+
+| Part | What it is | Where |
+|---|---|---|
+| **Emulator** | KytyPS5 Native with BC-250 fixes for streaming, audio and controller input | `src/` |
+| **Launcher** | Gamepad-first launcher (C# / .NET 10 / Avalonia) with a PS5-style interface | `beta/launcher/` |
+| **In-game menu** | Overlay with Menu, Graphics, Upscaling and Cheats tabs and a performance overlay | `src/graphics/presentation/gameMenu.cpp` |
+| **Leonida menu loader** | Loads the Leonida mod menu into `PPSA38500` | `src/loader/modMenu.cpp` |
+| **Game patches and defaults** | Version-checked cheat files and per-game default settings | `beta/patches/`, `beta/title-defaults/` |
+| **Documentation** | Technical notes, release records, build and validation reports | [`docs/`](docs/README.md) |
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Launcher](#launcher)
+- [In-game menu](#in-game-menu)
+- [Leonida mod menu](#leonida-mod-menu)
+- [Emulator changes from the base fork](#emulator-changes-from-the-base-fork)
+- [Building from source](#building-from-source)
+- [Test setup](#test-setup)
+- [User guide (base project, release 0.1.1)](#user-guide-base-project-release-011)
+- [Documentation](#documentation)
+- [Credits and licence](#credits-and-licence)
+
+## Quick start
+
+**Use a release AppImage.** Download it, make it executable and run it. Choose **Add Game Folder** in the launcher, pick a game, then choose **Play**. The step-by-step version, with checksums and the no-FUSE option, is in the [user guide](#start-here).
+
+```bash
+chmod +x KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
+./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
+```
+
+**Build it yourself.** See [Building from source](#building-from-source). To test your own emulator build, swap it into an extracted release AppImage as described there.
+
+**Add the Leonida mod menu.** Put the menu file in `~/.config/KytyPS5-Beta/mods/`. See [Leonida mod menu](#leonida-mod-menu). The menu is not part of this repo.
+
+## Launcher
+
+The launcher is designed for a gamepad, on a TV or in a Steam gaming-mode session, and works with a keyboard and mouse as well. It has four main pages: **Games** (home), **Library**, **Trophies** and **Settings**.
+
+- **Navigation.** D-pad or stick to move, **A** to select, **B** to go back. **LB/RB** switch between the main pages. Button prompts follow the connected pad: PlayStation symbols, Xbox letters, or Nintendo letters.
+- **Button prompts.** An overlay at the bottom of the screen shows what each button does. It hides itself after a few seconds of inactivity. Two separate switches in Settings control it: **Button prompts** for the main pages (off by default) and **Settings button prompts** (on by default).
+- **Settings are staged, not saved on the fly.** A change is held until you save it with **X**, or throw it away with **Y**. **Unsaved changes** stays pinned at the bottom while something is pending. Leaving the page with unsaved changes asks first. Some settings take effect on the next launch, and the launcher tells you after you save.
+- **Settings categories.** General, Graphics & Display, Upscaling & Frame Generation, Audio & Controller, Network, Cheats & Patches, Performance Profiles and Debug.
+- **Add Game Folder.** A built-in folder browser with **Add This Folder**, **Parent Folder** and **Home Folder** buttons. **File Manager…** opens your desktop's own folder picker (`kdialog`, `zenity` or `qarma`, whichever is installed).
+- **Control Centre** (Menu button). Default Settings, Session Log, Open Terminal, Stop Game (while a game is running), Return to Desktop Mode (in a gaming-mode session), Exit KytyPS5 and Shut Down.
+- **Trophies and Library.** A trophy list with sorting and per-trophy details, and a game library with search, sort and a per-game options menu.
+- **Music.** The dashboard plays each game's menu music when one is available. The game menu music volume defaults to 100%.
+
+### Interface sounds (optional)
+
+The launcher can play your own interface sounds. Put 16-bit, 48 kHz WAV files (stereo or mono) in `assets/sounds/ui/` inside the AppImage folder, named for the event they belong to:
+
+`move`, `confirm`, `back`, `previous`, `next`, `open`, `close`, `dialog`, `enable`, `disable`, `error`, `launch`, `blocked`
+
+`blocked` plays when a direction goes nowhere, for example at the end of a list. Any file that is missing falls back to the launcher's built-in sound (or stays silent, for `dialog` and `blocked`). No sound files are included in this repo.
+
+## In-game menu
+
+Open it during play with **Start + Back** (Options + Create on a DualSense) or **F10** on the keyboard.
+
+| Tab | Contents |
+|---|---|
+| **Menu** | Resume Game, Performance Overlay (Off, FPS, Compact, Detailed, Machine), Exit Game |
+| **Graphics** | The game's graphics settings, each marked LIVE, RELOAD or RESTART, with **Apply** and **Save for this game** |
+| **Upscaling** | Upscaler and frame generation, switched live where the title supports it |
+| **Cheats** | The game's cheat list, with on, off and live state |
+
+**LB/RB** change tabs. **A** picks a row and **Left/Right** change its value. **A** keeps the change and **B** undoes it. On the Graphics tab **X** applies and **Y** saves. The button prompts at the bottom of the menu follow the connected pad, as in the launcher.
 
 ## Leonida mod menu
 
@@ -41,10 +112,10 @@ You can also put `KEY=VALUE` lines (`KYTY_*` keys only, `#` for comments) in `~/
 - Some game patches still don't work.
 - Pressing the menu key while the game is loading can hang it. We haven't tracked this down.
 
-## What changed from the base fork
+## Emulator changes from the base fork
 
 Input and menus:
-- Tabs and a centred layout in Kyty's in-game menu. LB/RB switch tabs and Start+Select closes it.
+- A tabbed in-game menu (see [In-game menu](#in-game-menu)). LB/RB switch tabs and Start+Select closes it.
 - Pads with no touchpad (Xbox layout, Steam Deck's virtual pad) click the PS5 touchpad with Back/Select. A DualSense keeps its real one.
 
 Streaming and memory:
@@ -60,7 +131,7 @@ Audio:
 
 ## Building from source
 
-These steps follow `RELEASE-BUILD.md` from the base project. The author builds incrementally in `build-fast`; a clean from-scratch build of this exact snapshot hasn't been run yet, so expect to fix a missing package or two.
+These steps follow [`docs/release/RELEASE-BUILD.md`](docs/release/RELEASE-BUILD.md) from the base project. The author builds incrementally in `build-fast`; a clean from-scratch build of this exact snapshot hasn't been run yet, so expect to fix a missing package or two.
 
 You need Clang or GCC, CMake, Ninja, Git and the development packages for LZ4, Vulkan and XCB. The launcher needs the .NET 10 SDK. On CachyOS or Arch that is roughly:
 
@@ -101,9 +172,9 @@ find squashfs-root -name 'kyty_emulator*'
 
 Copy `build-fast/kyty_emulator` over the matching file `find` shows (keep a backup of the original), then start `squashfs-root/AppRun`. Close the emulator before you copy. Put the menu file next to the AppImage or point `KYTY_LEONIDA_MENU` at it.
 
-Full release packaging, including the HLX helper and the AppDir overlay, is covered in `RELEASE-BUILD.md` and `beta/packaging/README.md`.
+Full release packaging, including the HLX helper and the AppDir overlay, is covered in [`docs/release/RELEASE-BUILD.md`](docs/release/RELEASE-BUILD.md) and [`beta/packaging/README.md`](beta/packaging/README.md).
 
-## Our test setup
+## Test setup
 
 One machine, so treat this as a starting point and not a guarantee.
 
@@ -114,24 +185,11 @@ One machine, so treat this as a starting point and not a guarantee.
 
 Still open on this setup: texture pop-in while streaming, occasional mouth flicker, crackle at very low fps, and no GEM_VA2 in that kernel.
 
-## Credits
-
-- [Kyty](https://github.com/InoriRus/Kyty) by InoriRus and contributors, the original emulator (MIT, see `LICENSES/Kyty-MIT.txt`)
-- [superkeka/KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native), the native PS5 project this line traces back to. Several fixes here were adapted from it.
-- [MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native) and [MastaG/bc250-emulators](https://github.com/MastaG/bc250-emulators), for the BC-250 integrations and the patched kernel package
-- dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-, the fork this repo is based on
-- [HelixSR](https://github.com/lonewolf0622/HelixSR) and [ZArchive](https://github.com/Exzap/ZArchive), used by the base project
-- The Leonida mod menu, by its own authors
-
-Licensed under GPL v2 (`LICENSE`), with Kyty's MIT notice kept in `LICENSES/`. `SOURCE-PROVENANCE.md` lists the exact upstream revisions.
-
----
-
-# KytyPS5 Native BC-250 0.1.1
+## User guide (base project, release 0.1.1)
 
 KytyPS5 Native BC-250 0.1.1 is a portable, native PS5 emulator package for AMD BC-250 (GFX1013) with a controller-first launcher. It includes a game library, direct archive playback (extracted folders, standard `.zar`, and KYL4/LZ4 archives), per-game settings, per-game zswap shrinker control, native graphics options, executable-verified cheats, and offline contributor credits. This release targets **CachyOS BC-250 on x86-64-v3**.
 
-## Start here
+### Start here
 
 1. Download the AppImage (or `.tar.gz` archive) and `SHA256SUMS` from the 0.1.1 release.
 2. In the download directory, make the AppImage executable and start it.
@@ -146,7 +204,7 @@ KytyPS5 Native BC-250 0.1.1 is a portable, native PS5 emulator package for AMD B
 
 Once the AppImage is executable, it can also open from a graphical file manager. Use the same AppImage as a non-Steam game's executable when adding it to Steam and leave forced Proton compatibility off. This is a Linux application. Proton is used separately by the optional HLX helper. A compatible Gamescope session supplies its own display environment. The main launch path runs as your normal user.
 
-### Verify or run without FUSE
+#### Verify or run without FUSE
 
 If you downloaded both containers and the companion files, run the full checksum list. For a single AppImage download, select its line from the same list.
 
@@ -166,7 +224,7 @@ tar -xzf KytyPS5-Native-BC-250-0.1.1-x86_64.tar.gz
 
 Use the same options shown below with `AppRun` in the extracted directory.
 
-## What's new in 0.1.1
+### What's new in 0.1.1
 
 - **Faster Helix hand-off and wider consolidated backend coverage.** Early release and early start overlap GPU work with the optional Helix helper (`KYTYPS5_HLX_EARLY=0` disables both). ASTRO BOT and Ghost of Yōtei now run Helix and native FSR 3.1 frame generation on the consolidated backend (`KYTYPS5_LEGACY_UPSCALER_BACKEND=1` restores 0.1.0 routing).
 - **AMM memory reclamation, deferred VA batching, and automatic kernel fallbacks.** Unused 16 MiB automatic (AMM) GTT blocks are reclaimed under memory pressure, consecutive AMM map records coalesce under fail-closed deferred DRM timeline syncobj waits, and split 2 MiB entries automatically skip redundant remaps when the kernel advertises `amdgpu.bc250_prt_remainder_huge=Y` while safely retaining the emulator kept-part remap on older kernels.
@@ -175,18 +233,18 @@ Use the same options shown below with `AppRun` in the extracted directory.
 - **Audio, archive, and upstream fixes.** Title-made ACM spectral filter decoding with bounded LRU caches, multichannel-to-stereo ITU-R BS.775 fold-down, pure-Python LZ4 fallback for KYL4 archive scanning, per-title PlayGo toggle, and gamepad/save/POSIX/CPU-limit fixes.
 - **Expanded Developer settings and bundled cheats.** CPU scheduling, AMM VA batching, GTT demotion/packing, kept-part remap, and per-title PlayGo are directly configurable in Developer Settings alongside live kernel capability and zswap status reporting. Bundled executable-verified cheat files start off by default and preserve user choices across updates.
 
-See [Changelog](CHANGELOG.md) and [Release Notes](RELEASE-NOTES.md) for full details.
+See [Changelog](CHANGELOG.md) and [Release Notes](docs/release/RELEASE-NOTES.md) for full details.
 
-## Host requirements and validation
+### Host requirements and validation
 
 - **Hardware** is an AMD BC-250 with an x86-64-v3 CPU. Available cores, compute units, VRAM and GTT vary by board and host configuration.
 - **Driver stack** is a BC-250-capable AMDGPU/KFD kernel, Mesa RADV, the Vulkan loader, and read/write access to the matching `/dev/dri/renderD*` and `/dev/kfd`. The host supplies GPU queues, memory mappings and synchronization. Newer kernels advertising `amdgpu.bc250_prt_remainder_huge=Y` (patch 0040/0039) are detected automatically; older kernels remain supported via automatic kept-part remap fallback.
 - **Userspace** for the complete package imports glibc **2.44**, GLIBCXX **3.4.35**, and CXXABI **1.3.13**. The consolidated fast and serial cores (and zswap helper/lease tools) themselves import at most glibc **2.38**. Compatibility graphics and reference routes contribute to the higher package floor. The bundle includes .NET and Python.
 - **Desktop and input** use the host display, audio and input services. Use X11 or an Xwayland-enabled session for the launcher. DualSense discovery depends on the system exposing the controller to SDL.
 
-Validation used CachyOS BC-250 kernel `7.3.7-2.481-cachyos-bc250` (`bc250-fixes 1-5`), glibc 2.44 and Mesa RADV for GFX1013 on a 16 GB board (14 GiB GTT, 16 GB swapfile, `zswap.enabled=Y`, `zswap.shrinker_enabled=N`). The validation report covers build provenance, ABI audit, clean-XDG portability, launcher self-tests, ACM audio unit tests, zswap helper concurrency/recovery tests, and live multi-game regressions. [Validation report](VALIDATION-0.1.1.md)
+Validation used CachyOS BC-250 kernel `7.3.7-2.481-cachyos-bc250` (`bc250-fixes 1-5`), glibc 2.44 and Mesa RADV for GFX1013 on a 16 GB board (14 GiB GTT, 16 GB swapfile, `zswap.enabled=Y`, `zswap.shrinker_enabled=N`). The validation report covers build provenance, ABI audit, clean-XDG portability, launcher self-tests, ACM audio unit tests, zswap helper concurrency/recovery tests, and live multi-game regressions. [Validation report](docs/release/VALIDATION-0.1.1.md)
 
-## Library and archives
+### Library and archives
 
 | Input | Parallel reader | Compatibility reader |
 |---|---|---|
@@ -198,7 +256,7 @@ The two readers are available with the consolidated backend. **Parallel (Zstd / 
 
 The launcher reads title, version and artwork directly from a supported archive, including a game inside a nested directory. It caches the selected metadata and hands the original archive plus its nested path to the core. Archives can remain on an external drive. If a drive's mount path changes, add the library again under its new path. A standalone LZ4 stream needs conversion to a KYL4 ZArchive. Choose the consolidated backend for KYL4. The reference executables accept extracted games and their supported standard ZArchive inputs.
 
-### Create an archive
+#### Create an archive
 
 Use legally obtained, supported game data. Exzap ZArchive writes a standard archive from an extracted directory. Packwright 1.4.3 can stream supported PS5 debug packages into standard ZArchive without first creating a complete extracted game directory. Check the generated archive before relying on it.
 
@@ -210,7 +268,7 @@ packwright verify /path/to/game.zar
 
 A KYL4 archive needs a writer that explicitly emits the KYL4 format. The file extension alone does not change the codec. A standalone KYL4 converter remains outside the verified distribution. [Exzap ZArchive](https://github.com/Exzap/ZArchive) · [Packwright 1.4.3](https://github.com/itsmemac/Packwright/releases/tag/v1.4.3)
 
-## Performance profiles
+### Performance profiles
 
 Open **Settings → Performance Profiles** for the global selection. To try a change on one game, open that game's settings. Use **Inspect configuration** for one profile or **Compare profiles** for the settings that differ.
 
@@ -227,7 +285,7 @@ Both Superkeka variants request a transient per-game no-swap scope where the use
 
 A per-game profile can inherit the global configuration. **Restore profile defaults** returns the selected scope to its base strategy values. **Inherit global performance settings** clears the game-specific profile and strategy overrides. The active profile and manual overrides are visible in the launcher. If a driver feature falls back, the selected profile stays saved. Check Developer Settings and the launch log for the effective result.
 
-### Per-game zswap shrinker control (optional)
+#### Per-game zswap shrinker control (optional)
 
 On 16 GB boards, some memory-intensive titles with HelixSR and frame generation benefit from enabling Linux's zswap shrinker during play, while other titles prefer it disabled. Because `/sys/module/zswap/parameters/shrinker_enabled` is a global kernel parameter, 0.1.1 provides a persistent per-game setting (**Auto / Enabled / Disabled**) backed by an optional, narrowly scoped opt-in helper service (`kyty-zswap-helper`):
 
@@ -241,7 +299,7 @@ On 16 GB boards, some memory-intensive titles with HelixSR and frame generation 
 ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --uninstall-zswap-helper
 ```
 
-### Developer options and reference engines
+#### Developer options and reference engines
 
 - **Kernel capabilities** reports GEM_VA2, deferred TLB batching, huge PDE remainder (`bc250_prt_remainder_huge` patch 0040/0039), explicit synchronization, EOP, and live zswap shrinker/helper status.
 - **CPU and scheduling** exposes **PS5 CPU thread layout** (`KYTY_THREAD_LAYOUT`: PS5 layout / Host split / Off) and **Guest real-time thread priorities** (`KYTY_THREAD_RT`: Off recommended / Opt-in FIFO/RR).
@@ -251,7 +309,7 @@ On 16 GB boards, some memory-intensive titles with HelixSR and frame generation 
 - **Reference executables** are separate MastaG and Superkeka Dev routes for technical comparison. Their saves are isolated from the default consolidated route.
 - **Ray tracing and cheats:** Ray tracing is a separate option on supported routes. Bundled patches and cheats are version- and executable-checked against the installed title and start disabled by default.
 
-## Graphics, reconstruction and frame generation
+### Graphics, reconstruction and frame generation
 
 Three settings describe different parts of the graphics pipeline.
 
@@ -261,13 +319,13 @@ Three settings describe different parts of the graphics pipeline.
 
 For a new title, start with **Game default** reconstruction. This lets the title use its native TAA or reconstruction path. After setup, **Automatic** can select HLX FSR 4 for a compatible title. **HLX / FSR 4** and **HLX / DLSS (Model E)** request specific methods. The launcher keeps the saved selection and reports the effective game-native fallback when a requested component is unavailable. Some resolution and reconstruction changes apply on the next launch.
 
-### Native FSR 3.1 frame generation
+#### Native FSR 3.1 frame generation
 
 In **Upscaling & Frame Generation**, use **Frame Generation → FSR 3 · 2×** on a supported title. The core uses the game's depth and motion to insert a generated frame between rendered frames. **Automatic** can enable it below 50 rendered FPS where supported, and the core can pause it under memory pressure. A 30 FPS render rate with 2× frame generation can present around 60 FPS while the game logic and input still follow its rendered frames.
 
 Some version-checked titles expose extra **Frame Generation Corrections**. The master switch controls four corrections together and keeps their individual choices. Depending on the verified title, you may see screen-edge correction, local shadow or vehicle correction, character and occluder correction, and temporal shadow stabilization. Local strength adjusts the local correction. Resolution-aware working buffers and 32-phase jitter, depth, motion, reactive mask, LOD and history corrections are used on the matching integration paths. These controls can differ by title and build.
 
-### Lossless Scaling frame generation
+#### Lossless Scaling frame generation
 
 **Fixed 2×** doubles presentation frames. **Adaptive 60 FPS** aims for a 60 FPS presentation target. The two Lossless Scaling modes use the MAKO presentation layer and need a compatible `Lossless.dll` from your own Lossless Scaling installation. Kyty can detect it in a Steam library or import it explicitly:
 
@@ -277,11 +335,11 @@ Some version-checked titles expose extra **Frame Generation Corrections**. The m
 
 Choose one frame generator for troubleshooting. Active Lossless Scaling takes precedence over native FSR 3.1. If its DLL is unavailable, the launcher reports that the requested frame generation is off. Try the game with frame generation **Off** first if you see ghosting, uneven pacing, black screens or memory pressure.
 
-## Set up optional HelixSR
+### Set up optional HelixSR
 
 You can play with game-native graphics before setting up anything here. The package bundles only the redistributable MIT HLX IPC helper (`beta/hlx-helper`); non-redistributable HelixSR FSR 4 and NVIDIA DLSS components are never bundled and are imported or generated locally by the user.
 
-### HLX FSR 4
+#### HLX FSR 4
 
 1. Obtain the official **HelixSR 3.4.1 ZIP** and a compatible **Proton Wine 11** runtime. Use the Proton `files` directory that contains executable `bin/wine`. [HelixSR 3.4.1 ZIP](https://github.com/lonewolf0622/HelixSR/releases/download/v3.4.1/HelixSR-3.4.1.zip) · [CachyOS Proton](https://github.com/CachyOS/proton-cachyos)
 2. Register Proton and import the ZIP. Keep the Proton directory in place because Kyty registers it by path.
@@ -296,7 +354,7 @@ You can play with game-native graphics before setting up anything here. The pack
 
 The official ZIP SHA-256 is `31ab3fcee0aa385712c123c6717dc579c60aeaeff40f705dbe91753f96ac46da`. Pass the original release ZIP to the importer. If Proton moves, register its new `files` path. A successful import confirms local file availability. A game launch provides the evidence that the route initialized.
 
-### HLX DLSS Model E
+#### HLX DLSS Model E
 
 Register Proton and have the same official HelixSR ZIP available. Run this explicit setup from a terminal:
 
@@ -307,7 +365,7 @@ Register Proton and have the same official HelixSR ZIP available. Run this expli
 
 HelixSR can prompt before obtaining NVIDIA components. Its setup generates the network locally and places the result under the Kyty user data directory. The optional desktop shortcut also opens setup in a terminal and asks for the ZIP path. When setup succeeds, choose **HLX / DLSS (Model E)** for the applicable title and restart the game. A game launch does not initiate a network download or substitute FSR 4 for missing DLSS. See the startup log for the recorded fallback if initialization fails.
 
-## Controller, operation and troubleshooting
+### Controller, operation and troubleshooting
 
 - Use the DualSense PS button to open the in-game controls where supported. In the launcher, use the D-pad and confirm/back buttons. On a keyboard, use arrows, Enter and Escape. `F3` opens settings, `F4` opens the library, `F10` opens session controls, and `F11` toggles fullscreen.
 - **The launcher fails to start.** Run it from a terminal so you can see the error. Try the TAR's `AppRun` if FUSE mounting fails.
@@ -315,7 +373,7 @@ HelixSR can prompt before obtaining NVIDIA components. Its setup generates the n
 - **The game fails to initialize graphics.** Run the doctor. Check RADV selection, render-node access and KFD access. Try the **Compatibility** profile or start the launcher with the Safe Launch environment setting below to see whether optional paths are involved. A host without the required AMDGPU/KFD features needs a suitable host configuration.
 - **A setting did not take effect.** Check the game-specific profile, the selected executable and its log. Reopen the game after changing startup-only graphics settings. The title, version and capability checks can determine which controls apply.
 
-### Desktop shortcut and Safe Launch
+#### Desktop shortcut and Safe Launch
 
 ```bash
 ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --install-desktop
@@ -324,7 +382,7 @@ KYTYPS5_SAFE_LAUNCH=1 ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage
 
 The desktop shortcut points to the current AppImage location. Run the installer again if you move it. Safe Launch selects the consolidated serial archive reader and disables optional graphics injection for launches in that session. Start the launcher again normally to return to your saved choices.
 
-### Diagnostic commands and optional host preparation
+#### Diagnostic commands and optional host preparation
 
 ```bash
 ./KytyPS5-Native-BC-250-0.1.1-x86_64.AppImage --doctor
@@ -337,7 +395,7 @@ The desktop shortcut points to the current AppImage location. Run the installer 
 
 The doctor reads CPU and GPU information, render and KFD access, kernel capabilities (including `bc250_prt_remainder_huge` and zswap shrinker helper state), memory and swap, and available session information. `--collect-report` saves a local diagnostic archive. Review it before sharing because logs can contain system details and paths. `--prepare-system --status` and `--prepare-system --dry-run` show the optional managed host presets. Applying those presets requires administrator access and a reboot. `--prepare-system --revert` reverses the managed preset changes. Skip these preparation commands on a correctly configured host.
 
-## Saves, updates and offline use
+### Saves, updates and offline use
 
 | Location with default XDG paths | Contents |
 |---|---|
@@ -350,6 +408,30 @@ The doctor reads CPU and GPU information, render and KFD access, kernel capabili
 
 The active XDG variables override these defaults. To update, quit the launcher and replace the AppImage or extracted directory. Keep the XDG directories to retain your choices and saves. The launcher, library and core work offline with local game data and an already configured host. Optional setup is separate.
 
-## Contributors and source
+### Contributors and source
 
-KytyPS5 Native builds on the original Kyty work, Superkeka's KytyPS5-Native project, MastaG's BC-250 additions, and Lonewolf0622's HelixSR. **Tributes & Credits** presents the three original odes and formal credits offline. [Changelog](CHANGELOG.md) · [Validation report](VALIDATION-0.1.1.md) · [Source provenance](SOURCE-PROVENANCE.md) · [Build guide](RELEASE-BUILD.md) · [Third-party notices](beta/packaging/THIRD-PARTY.md)
+KytyPS5 Native builds on the original Kyty work, Superkeka's KytyPS5-Native project, MastaG's BC-250 additions, and Lonewolf0622's HelixSR. **Tributes & Credits** presents the three original odes and formal credits offline. [Changelog](CHANGELOG.md) · [Validation report](docs/release/VALIDATION-0.1.1.md) · [Source provenance](docs/release/SOURCE-PROVENANCE.md) · [Build guide](docs/release/RELEASE-BUILD.md) · [Third-party notices](beta/packaging/THIRD-PARTY.md)
+
+## Documentation
+
+All documentation except this README and the changelog lives under [`docs/`](docs/README.md).
+
+| Document | What it covers |
+|---|---|
+| [Documentation index](docs/README.md) | Everything below, with a short description of each file |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+| [docs/release/](docs/release/) | Release build guide, release notes, source provenance and validation reports |
+| [docs/AUTO_UPSCALER.md](docs/AUTO_UPSCALER.md) | Automatic upscaler and frame-generation integration |
+| Technical notes in [`docs/`](docs/README.md) | Native GPU, shader, SteamOS and per-game investigations |
+| [beta/packaging/](beta/packaging/README.md) | Packaging scripts and the third-party inventory |
+
+## Credits and licence
+
+- [Kyty](https://github.com/InoriRus/Kyty) by InoriRus and contributors, the original emulator (MIT, see `LICENSES/Kyty-MIT.txt`)
+- [superkeka/KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native), the native PS5 project this line traces back to. Several fixes here were adapted from it.
+- [MastaG/KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native) and [MastaG/bc250-emulators](https://github.com/MastaG/bc250-emulators), for the BC-250 integrations and the patched kernel package
+- dmorazasanchez/KytyPS5-Native---BC-250-HelixSR-, the fork this repo is based on
+- [HelixSR](https://github.com/lonewolf0622/HelixSR) and [ZArchive](https://github.com/Exzap/ZArchive), used by the base project
+- The Leonida mod menu, by its own authors
+
+Licensed under GPL v2 (`LICENSE`), with Kyty's MIT notice kept in `LICENSES/`. [`docs/release/SOURCE-PROVENANCE.md`](docs/release/SOURCE-PROVENANCE.md) lists the exact upstream revisions.

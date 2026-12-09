@@ -55,7 +55,7 @@ internal static class GameArchive
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path))).ToLowerInvariant();
         var folder = System.IO.Path.Combine(Environment.GetEnvironmentVariable("KYTYPS5_CACHE_ROOT") ?? Preferences.Root, "archive-cache", key);
         var stampPath = System.IO.Path.Combine(folder, ".archive-stamp");
-        var stamp = $"2|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        var stamp = $"3|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
         if (File.Exists(stampPath) && File.ReadAllText(stampPath) == stamp) return folder;
 
         using var archive = ZArchive.Open(path) ?? throw new InvalidDataException("Unreadable game archive: " + path);
@@ -81,6 +81,28 @@ internal static class GameArchive
                 throw new InvalidDataException("Damaged archive metadata: " + name, error);
             }
             File.WriteAllBytes(System.IO.Path.Combine(folder, "sce_sys", name), data);
+        }
+        // The trophy packages (sce_sys/trophy2/trophyNN.ucp) are read for the trophy list.
+        var sysPrefix = (gameRoot.Length == 0 ? "" : gameRoot + "/") + "sce_sys/trophy2";
+        var trophyDirectory = archive.LookUp(sysPrefix);
+        if (archive.IsDirectory(trophyDirectory))
+        {
+            var trophyFolder = System.IO.Path.Combine(folder, "sce_sys", "trophy2");
+            Directory.CreateDirectory(trophyFolder);
+            foreach (var entry in archive.GetEntries(trophyDirectory))
+            {
+                if (entry.IsDirectory || entry.Size > 128UL * 1024 * 1024 ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(entry.Name, @"^trophy\d\d\.ucp$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) continue;
+                var node = archive.LookUp(sysPrefix + "/" + entry.Name);
+                if (!archive.IsFile(node)) continue;
+                var data = new byte[(int)archive.GetFileSize(node)];
+                try
+                {
+                    if (archive.Read(node, 0, data) != data.Length) continue;
+                }
+                catch (ZstdSharp.ZstdException) { continue; }
+                File.WriteAllBytes(System.IO.Path.Combine(trophyFolder, System.IO.Path.GetFileName(entry.Name)), data);
+            }
         }
         File.WriteAllText(System.IO.Path.Combine(folder, ".game-root"), gameRoot);
         File.WriteAllText(stampPath, stamp);

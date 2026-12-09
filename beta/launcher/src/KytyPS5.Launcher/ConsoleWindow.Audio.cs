@@ -54,7 +54,7 @@ internal sealed partial class ConsoleWindow
         AddVolumeSlider(content, "Music volume", () => options.MusicVolume, value => options.MusicVolume = value);
         Toggle("Interface sounds", () => options.SoundsEnabled, enabled => options.SoundsEnabled = enabled);
         AddVolumeSlider(content, "Interface sounds volume", () => options.SoundsVolume, value => options.SoundsVolume = value);
-        var test = Setting("Test sound", SoundLabel(_testSound), "Select to preview. Left / right chooses another effect, including distinct L1 and R1 sounds.");
+        var test = Setting("Test sound", SoundLabel(_testSound), "Select to preview. Left / right chooses another effect, including separate previous and next sounds.");
         test.Classes.Add("audioPreview");
         test.Click += (_, _) => _audio.Sounds.Preview(_testSound);
         _adjust[test] = direction =>
@@ -97,7 +97,7 @@ internal sealed partial class ConsoleWindow
     private void SelectMusicTheme(string id)
     {
         _preferences.Audio.Theme = id;
-        _preferences.PlayTitleMusic = false; // Selecting a dashboard theme takes precedence over optional game previews.
+        _preferences.GameMusicOff = true; // Choosing a dashboard theme takes precedence over the game's own music.
         SaveAudio(); UpdateMusicCredit(); _audio.Sounds.Request(MusicLibrary.Resolve(_preferences.Audio) is null ? UiSound.Error : UiSound.Confirm);
     }
     private void UpdateMusicCredit()
@@ -132,7 +132,7 @@ internal sealed partial class ConsoleWindow
         {
             _saveStatus.Text = "Importing and checking audio…";
             var destination = await MusicLibrary.ImportAsync(file, id);
-            _preferences.Audio.Imports[id] = destination; _preferences.PlayTitleMusic = false;
+            _preferences.Audio.Imports[id] = destination; _preferences.GameMusicOff = true;
             SaveAudio(); if (_page == "settings" && _groups[_category].Id == "Audio") { SetCategory(_category); Focus(_rows.ElementAtOrDefault(6)); }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.ComponentModel.Win32Exception or OperationCanceledException)
@@ -155,7 +155,7 @@ internal sealed partial class ConsoleWindow
     private static string SoundLabel(UiSound sound) => sound switch
     {
         UiSound.Move => "Move", UiSound.Confirm => "Confirm", UiSound.Back => "Back / cancel",
-        UiSound.Previous => "L1 / previous", UiSound.Next => "R1 / next", UiSound.Open => "Open panel",
+        UiSound.Previous => "Previous", UiSound.Next => "Next", UiSound.Open => "Open panel",
         UiSound.Close => "Close panel", UiSound.Enable => "Enable setting", UiSound.Disable => "Disable setting",
         UiSound.Error => "Error / unavailable", UiSound.Launch => "Launch game", _ => sound.ToString(),
     };

@@ -45,18 +45,7 @@ internal sealed partial class ConsoleWindow
 
         bool Save(Action<Dictionary<string, string>> update)
         {
-            try
-            {
-                KytyBridge.UpdateProfile(game?.TitleId, game?.Path, update, clearMenuPreferences: false);
-                update(_values);
-                _saveStatus.Text = "✓  Saved  /  Game restart required";
-                return true;
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-            {
-                Message("Could not save setting", e.Message);
-                return false;
-            }
+            return Commit(update);
         }
 
         void AddOption(StackPanel panel, GameRuntimeTuning.Option option)
@@ -153,9 +142,9 @@ internal sealed partial class ConsoleWindow
         reset.Click += (_, _) =>
         {
             if (!Save(GameRuntimeTuning.RestoreCorrections)) return;
-            _values = KytyBridge.Load(game?.TitleId, game?.Path);
+            _values = LoadValues();
             foreach (var update in refresh) update();
-            _saveStatus.Text = "✓  Defaults restored  /  Game restart required";
+            if (!HasUnsaved) _saveStatus.Text = "✓  Defaults restored  /  Game restart required";
         };
         host.Children.Add(reset);
     }

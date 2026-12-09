@@ -16,7 +16,7 @@ internal sealed partial class ConsoleWindow
     private void RefreshSettingsFocus(string? name = null)
     {
         SetCategory(_category);
-        Focus(_rows.FirstOrDefault(b => name is not null && b.Name == name) ?? _rows.FirstOrDefault() ?? _categories[_category]);
+        Focus(_editRow ?? _rows.FirstOrDefault(b => name is not null && b.Name == name) ?? _rows.FirstOrDefault() ?? LeftFocus());
     }
 
     private Button ActionRow(StackPanel parent, string title, string state, string description, Action action, string? name = null)
@@ -30,18 +30,7 @@ internal sealed partial class ConsoleWindow
 
     private bool UpdatePerformance(Action<Dictionary<string, string>> update)
     {
-        try
-        {
-            KytyBridge.UpdateProfile(_settingsGame?.TitleId, _settingsGame?.Path, update, clearMenuPreferences: false);
-            _values = KytyBridge.Load(_settingsGame?.TitleId, _settingsGame?.Path);
-            _saveStatus.Text = "✓  Saved  /  Applies on the next launch";
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-        {
-            Message("Could not save setting", e.Message);
-            return false;
-        }
+        return Commit(update);
     }
 
     private void AddPerformanceProfiles(StackPanel content)
@@ -61,10 +50,9 @@ internal sealed partial class ConsoleWindow
         Card(0, "dmoraza", "Dmorazasanchez", "Recommended", "#9FCFFF", "#142C45",
             "The validated Beta 15/16 configuration.", "Helix, graphics, frame generation, KYL4 and native GPU memory.");
         Card(1, "mastag", "MastaG", "", "#F2B774", "#2B221E",
-            "BC-250 memory and streaming strategies.", "Contiguous AMM allocation, batching, stream renewal and measured APR tuning.",
-            "The Smith of Silicon");
+            "BC-250 memory and streaming strategies.", "Contiguous AMM allocation, batching, stream renewal and measured APR tuning.");
         Card(2, "superkeka-" + _superkekaVariant, "Superkeka", "", "#E7CC93", "#1C2739",
-            "Native emulator allocation strategies.", "Main uses first fit. Dev uses block-aware best fit.", "The Architect of Worlds");
+            "Native emulator allocation strategies.", "Main uses first fit. Dev uses block-aware best fit.");
 
         ActionRow(content, "Compatibility", active == "compatibility" ? "Active" : "Apply profile",
             "Conservative unbind, virtual memory and APR settings.", () => ApplyProfile("compatibility", "CompatibilityProfile"), "CompatibilityProfile");
@@ -117,7 +105,7 @@ internal sealed partial class ConsoleWindow
         AddReadOnlyRow(content, "Zswap shrinker status", statusBadge, statusDetail);
 
         void Card(int column, string id, string name, string badge, string accent, string panel,
-            string description, string strengths, string? tribute = null)
+            string description, string strengths)
         {
             var isSuperkeka = column == 2;
             var selected = isSuperkeka ? active.StartsWith("superkeka-", StringComparison.Ordinal) : active == id;
@@ -149,12 +137,6 @@ internal sealed partial class ConsoleWindow
                 : selected ? "Reapply profile" : "Apply profile", 4,
                 () => ApplyProfile(isSuperkeka ? "superkeka-" + variant : id, applyName), applyName);
             CardButton("Inspect configuration", 5, () => Inspect(isSuperkeka ? "superkeka-" + variant : id), "InspectProfile" + column);
-            if (tribute is not null)
-            {
-                var tributeId = isSuperkeka ? "superkeka" : id;
-                CardButton(tribute + "  ↗", 6, () => ShowOde(tributeId, () => ReturnToSetting("Performance", "ProfileTribute" + column)),
-                    "ProfileTribute" + column);
-            }
             var card = new Border
             {
                 Background = Brush(panel), BorderBrush = Brush(selected ? accent : "#34445D"), BorderThickness = new(selected ? 2 : 1),
@@ -193,7 +175,7 @@ internal sealed partial class ConsoleWindow
             var target = _profileGridActions.Where(p => p.Value.Card == nextCard)
                 .OrderBy(p => Math.Abs(p.Value.Action - current.Action)).Select(p => p.Key).FirstOrDefault();
             if (target is not null) Focus(target);
-            else if (action == PadAction.Left) Focus(_categories[_category]);
+            else if (action == PadAction.Left) Focus(LeftFocus());
             return true;
         }
         if (action is not (PadAction.Up or PadAction.Down)) return false;
@@ -202,7 +184,7 @@ internal sealed partial class ConsoleWindow
             ? neighbors.Where(p => p.Value.Action < current.Action).OrderByDescending(p => p.Value.Action)
             : neighbors.Where(p => p.Value.Action > current.Action).OrderBy(p => p.Value.Action);
         Focus(next.Select(p => p.Key).FirstOrDefault() ??
-            (action == PadAction.Up ? _categories[_category] : _rows.FirstOrDefault(b => !_profileGridActions.ContainsKey(b))));
+            (action == PadAction.Up ? LeftFocus() : _rows.FirstOrDefault(b => !_profileGridActions.ContainsKey(b))));
         return true;
     }
 

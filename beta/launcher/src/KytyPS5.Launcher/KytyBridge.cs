@@ -79,7 +79,7 @@ internal static class KytyBridge
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
         new("KYTY_THREAD_LAYOUT", "PS5 CPU thread layout", "CPU / Controller", "1", ["1","host","0"]),
-        new("KYTY_THREAD_RT", "Guest real-time thread priorities", "CPU / Controller", "0", ["0","1"]),
+        new("KYTY_THREAD_RT", "Real-time game threads", "CPU / Controller", "0", ["0","1"]),
         new("KYTY_BC250_AUDIO_TEST", "Demon's Souls audio mix (Original / Dialogue test)", "CPU / Controller", "off", ["off","dialogue"]),
         new("language", "Console language", "CPU / Controller", "1", ["0","1","2","3","4","5"], "--console-language"),
         new("user", "PS5 user name", "CPU / Controller", "Kyty", null, "--user-name"),
@@ -93,12 +93,12 @@ internal static class KytyBridge
         new("amd", "AMD CPU patches", "CPU / Controller", "0", ["0","1"], Boolean:true),
 
         new("archive_reader", "Archive reader", "Patches / Advanced", "fast", ["fast","compatibility"]),
-        new("zswap_shrinker", "Zswap shrinker", "Performance", "auto", ["auto","enabled","disabled"]),
-        new("KYTY_AMM_VA_BATCH", "AMM deferred VA sync batching", "Performance", "1", ["1","0"]),
-        new("KYTY_AMM_U1", "AMM U1 map batching", "Performance", "0", ["0","1"]),
-        new("KYTY_AMM_DEMOTE", "AMM GTT unused block demotion", "Performance", "1", ["1","0"]),
-        new("KYTY_AMM_RESIDENT_PACK", "AMM resident packing", "Performance", "1", ["1","0"]),
-        new("KYTY_NATIVE_GPU_KEPT_REMAP", "Split 2 MiB kept-part remap", "Performance", "auto", ["auto","1","0"]),
+        new("zswap_shrinker", "Compressed swap trimming", "Performance", "auto", ["auto","enabled","disabled"]),
+        new("KYTY_AMM_VA_BATCH", "Batch GPU memory mapping", "Performance", "1", ["1","0"]),
+        new("KYTY_AMM_U1", "Alternative mapping batching", "Performance", "0", ["0","1"]),
+        new("KYTY_AMM_DEMOTE", "Release unused GPU memory", "Performance", "1", ["1","0"]),
+        new("KYTY_AMM_RESIDENT_PACK", "Pack GPU memory blocks", "Performance", "1", ["1","0"]),
+        new("KYTY_NATIVE_GPU_KEPT_REMAP", "Large-page memory fix", "Performance", "auto", ["auto","1","0"]),
         new("patch", "Game patch JSON or XML path (optional)", "Patches / Advanced", ""),
         new("addcont", "DLC directory (optional)", "Patches / Advanced", ""),
         new("shaderlog", "Shader log output", "Patches / Advanced", "Silent", ["Silent","Console","File"], "--shader-log-direction"),
@@ -147,10 +147,40 @@ internal static class KytyBridge
     {
         if (string.IsNullOrWhiteSpace(ebootPath))
             return Path.Combine(DirectoryRoot, "global.json");
+        var title = string.IsNullOrWhiteSpace(titleId) ? "" : new string(titleId.Where(char.IsLetterOrDigit).ToArray());
+        if (title.Length > 0)
+        {
+            // Keyed by title ID so moving or renaming the game folder keeps its settings.
+            var byTitle = Path.Combine(DirectoryRoot, title + ".json");
+            MigrateLegacyProfile(title, byTitle);
+            return byTitle;
+        }
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(ebootPath)));
         var tag = Convert.ToHexString(bytes)[..12].ToLowerInvariant();
-        var title = string.IsNullOrWhiteSpace(titleId) ? "game" : new string(titleId.Where(char.IsLetterOrDigit).ToArray());
-        return Path.Combine(DirectoryRoot, $"{title}-{tag}.json");
+        return Path.Combine(DirectoryRoot, $"game-{tag}.json");
+    }
+
+    // Older builds keyed profiles by a hash of the game path ("<TITLE>-<12 hex>.json"), so a moved game lost its settings.
+    // On first use, copy the most recently changed old profile (and its sidecars) to the title-ID name. Old files stay.
+    static void MigrateLegacyProfile(string title, string target)
+    {
+        try
+        {
+            if (File.Exists(target) || !Directory.Exists(DirectoryRoot)) return;
+            var legacy = Directory.EnumerateFiles(DirectoryRoot, title + "-*.json")
+                .Where(f => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f),
+                    "^" + System.Text.RegularExpressions.Regex.Escape(title) + "-[0-9a-f]{12}\\.json$"))
+                .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+            if (legacy is null) return;
+            foreach (var side in Directory.EnumerateFiles(DirectoryRoot, Path.GetFileName(legacy) + ".*"))
+            {
+                var suffix = Path.GetFileName(side)[Path.GetFileName(legacy).Length..];
+                var dest = target + suffix;
+                if (!File.Exists(dest)) File.Copy(side, dest);
+            }
+            File.Copy(legacy, target);
+        }
+        catch (Exception error) { Console.Error.WriteLine("[KytyBridge] Profile migration skipped: " + error.Message); }
     }
 
     public static Dictionary<string, string> Load(string? titleId, string? gamePath)

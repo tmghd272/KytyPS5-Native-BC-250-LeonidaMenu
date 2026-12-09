@@ -87,6 +87,8 @@ void OnFrameBoundary();
 
 // Menu actions (called from the window/menu thread; never mutate guest memory directly).
 bool StageStep(const std::string& id, int delta);
+// Puts a staged value back exactly as it was (the menu uses it to undo an edit).
+void RestoreStaged(const std::string& id, bool has_override, double value);
 bool ApplyStaged(std::string* message);
 bool SaveCustomConfig(std::string* message);
 bool RestoreOriginal(std::string* message);

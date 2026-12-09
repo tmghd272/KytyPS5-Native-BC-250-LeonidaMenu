@@ -8,16 +8,16 @@ internal sealed partial class ConsoleWindow
     private string _developerSearch = "";
     private static readonly (string Category, string[] Options)[] DeveloperGroups =
     [
-        ("CPU and scheduling", ["KYTY_THREAD_LAYOUT", "KYTY_THREAD_RT", "KYTY_BC250_CPU_AFFINITY", "KYTY_BC250_CPU_NICE", "amd", "user", "userId"]),
+        ("CPU and scheduling", ["KYTY_THREAD_LAYOUT", "KYTY_THREAD_RT", "KYTY_BC250_CPU_AFFINITY", "KYTY_BC250_CPU_NICE"]),
         ("GPU memory management", ["zswap_shrinker", "KYTY_AMM_DEMOTE", "KYTY_AMM_RESIDENT_PACK", "KYTY_NATIVE_GPU_KEPT_REMAP"]),
         ("GPU synchronization", []),
         ("APR and AMM asset streaming", ["KYTY_AMM_VA_BATCH", "KYTY_AMM_U1"]),
-        ("Archive processing", ["archive_reader", "playgo"]),
-        ("Native rendering", ["gpu", "tessellation", "KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "KYTY_NATIVE_GPU_SKIP_PS"]),
+        ("Archive processing", ["archive_reader"]),
+        ("Native rendering", ["KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "KYTY_NATIVE_GPU_SKIP_PS"]),
         ("Temporal reconstruction", []),
         ("Frame generation", []),
-        ("Presentation and frame pacing", ["present", "vblank", "nosplash"]),
-        ("Diagnostics", ["overlay", "validation", "shaderValidate", "gpuAssist", "shaderlog", "printf", "commandDump", "debugDump"]),
+        ("Presentation and frame pacing", []),
+        ("Diagnostics", []),
     ];
 
     private static readonly Dictionary<string, string[]> LegacyOptions = new(StringComparer.Ordinal)
@@ -27,7 +27,7 @@ internal sealed partial class ConsoleWindow
         ["GPU synchronization"] = ["KYTY_NATIVE_GPU_KFD_QUEUES", "KYTY_NATIVE_GPU_KFD_MEMORY",
             "KYTY_NATIVE_GPU_KFD_IB", "KYTY_NATIVE_GPU_ACB_RINGS", "KYTY_NATIVE_GPU_ACB_DEFER",
             "KYTY_NATIVE_GPU_IRQ", "KYTY_NATIVE_GPU_STOCK_IRQ"],
-        ["Native rendering"] = ["shaderopt", "readbackLinear", "readbackTiled", "rawsync"],
+        ["Native rendering"] = [],
     };
 
     private void AddDeveloperSettings(StackPanel content)
@@ -70,7 +70,8 @@ internal sealed partial class ConsoleWindow
                         {
                             var file = KytyBridge.ProfileFile(_settingsGame.TitleId, _settingsGame.Path);
                             if (File.Exists(file)) File.Move(file, file + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff"));
-                            _values = KytyBridge.Load(_settingsGame.TitleId, _settingsGame.Path);
+                            _pending.Clear();
+                            _values = LoadValues();
                             RefreshSettingsFocus();
                         }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Message("Could not reset profile", e.Message); }
