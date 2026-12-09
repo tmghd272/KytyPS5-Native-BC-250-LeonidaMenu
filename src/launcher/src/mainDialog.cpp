@@ -22,6 +22,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -130,6 +131,12 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	ApplyTheme(g_theme);
 	m_ui->check_updates_link->setVisible(UpdateChecker::IsSupported());
 	m_ui->check_updates_on_startup->setVisible(UpdateChecker::IsSupported());
+	// Started by the KytyPS5 start-up script, which opens the gamepad UI when this one exits with 75.
+	if (qEnvironmentVariableIsSet("KYTYPS5_UI_SWITCH")) {
+		auto* switch_ui = new QPushButton(tr("Switch to Gamepad UI"), main_dialog);
+		m_ui->versionLayout->addWidget(switch_ui);
+		connect(switch_ui, &QPushButton::clicked, main_dialog, []() { QApplication::exit(75); });
+	}
 #if defined(__APPLE__)
 	m_ui->close_terminal->setVisible(false); // The emulator runs without a terminal.
 #endif

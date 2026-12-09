@@ -99,6 +99,9 @@ internal static class KytyBridge
         new("KYTY_AMM_DEMOTE", "Release unused GPU memory", "Performance", "1", ["1","0"]),
         new("KYTY_AMM_RESIDENT_PACK", "Pack GPU memory blocks", "Performance", "1", ["1","0"]),
         new("KYTY_NATIVE_GPU_KEPT_REMAP", "Large-page memory fix", "Performance", "auto", ["auto","1","0"]),
+        new("patchesOn", "Cheats and patches", "Patches / Advanced", "1", ["0","1"], Boolean:true),
+        new("modsOn", "Mods", "Patches / Advanced", "1", ["0","1"], Boolean:true),
+        new("modFile", "Mod file (optional)", "Patches / Advanced", ""),
         new("patch", "Game patch JSON or XML path (optional)", "Patches / Advanced", ""),
         new("addcont", "DLC directory (optional)", "Patches / Advanced", ""),
         new("shaderlog", "Shader log output", "Patches / Advanced", "Silent", ["Silent","Console","File"], "--shader-log-direction"),
@@ -221,16 +224,81 @@ internal static class KytyBridge
                 }
                 catch (Exception error) { Console.Error.WriteLine("[KytyBridge] Invalid menu settings: " + error.Message); }
         }
-        // Beta ships opt-in, exact-version cheat plans in a writable per-user directory.
-        var bundledPatches = Environment.GetEnvironmentVariable("KYTYPS5_PATCH_ROOT");
-        if (string.IsNullOrEmpty(result.GetValueOrDefault("patch")) && gamePath is not null &&
-            bundledPatches is not null && Directory.Exists(bundledPatches))
+        // "patch" is only what the user typed or picked. "patchFile" is the file actually used: that path while it
+        // still exists and matches this game, otherwise the matching file in the user's patch folders.
+        var configured = result.GetValueOrDefault("patch") ?? "";
+        result["patchFile"] = configured;
+        if (gamePath is not null && (configured.Length == 0 || !File.Exists(configured) || !PatchMatchesGame(configured, gamePath, titleId)))
         {
-            var match = Directory.EnumerateFiles(bundledPatches, "*.json")
-                .FirstOrDefault(p => PatchMatchesGame(p, gamePath, titleId));
-            if (match is not null) result["patch"] = match;
+            var found = FindGamePatch(gamePath, titleId);
+            if (found is not null) result["patchFile"] = found;
         }
         return result;
+    }
+
+    // Where the user's cheat and patch files live: <config>/patches, i.e. ~/.config/KytyPS5-Beta/patches. Nothing inside
+    // the AppImage is used. Older setups kept them in <data>/runtime/_Patches (KYTYPS5_PATCH_ROOT); those still work.
+    /// <summary>Where mod files (.elf, for example a LeonidaLoader_*.elf) are kept: next to the user's patches, never inside the AppImage.</summary>
+    public static string ModsFolder() => Path.Combine(Path.GetDirectoryName(PatchWriteRoot()) ?? ".", "mods");
+
+    /// <summary>The .elf files in the mods folder, newest first (the emulator uses the newest one when none is chosen).</summary>
+    public static List<string> FindMods()
+    {
+        try
+        {
+            var folder = ModsFolder();
+            if (!Directory.Exists(folder)) return [];
+            return Directory.EnumerateFiles(folder, "*.elf").OrderByDescending(File.GetLastWriteTimeUtc).ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    public static string PatchWriteRoot()
+    {
+        var config = Environment.GetEnvironmentVariable("KYTYPS5_CONFIG_ROOT");
+        if (string.IsNullOrWhiteSpace(config))
+        {
+            var xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+            config = Path.Combine(string.IsNullOrWhiteSpace(xdg)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config") : xdg, "KytyPS5-Beta");
+        }
+        return Path.Combine(config, "patches");
+    }
+
+    static IEnumerable<string> PatchFolders()
+    {
+        yield return PatchWriteRoot();
+        var legacy = Environment.GetEnvironmentVariable("KYTYPS5_PATCH_ROOT");
+        if (!string.IsNullOrWhiteSpace(legacy)) yield return legacy;
+        var data = Environment.GetEnvironmentVariable("KYTYPS5_DATA_ROOT");
+        if (string.IsNullOrWhiteSpace(data))
+        {
+            var xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            data = Path.Combine(string.IsNullOrWhiteSpace(xdg)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share") : xdg, "KytyPS5-Beta");
+        }
+        yield return Path.Combine(data, "runtime", "_Patches");
+    }
+
+    /// <summary>The cheat or patch file for this exact game and version, from the user's patch folders. Null when none.</summary>
+    public static string? FindGamePatch(string? gamePath, string? titleId)
+    {
+        if (gamePath is null || string.IsNullOrWhiteSpace(titleId)) return null;
+        foreach (var folder in PatchFolders().Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                if (!Directory.Exists(folder)) continue;
+                foreach (var pattern in new[] { "*.json", "*.xml" })
+                    foreach (var file in Directory.EnumerateFiles(folder, pattern).OrderBy(f => f, StringComparer.Ordinal))
+                        if (PatchMatchesGame(file, gamePath, titleId)) return file;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine("[KytyBridge] Cheat folder lookup failed: " + error.Message);
+            }
+        }
+        return null;
     }
 
     // Read-only compatibility import. The user's Qt profiles and saves are NEVER rewritten.
@@ -515,8 +583,9 @@ internal static class KytyBridge
             if (!mapping.Contains('=') || mapping.Length > 160) continue;
             args.AddRange(["--keymap", mapping]);
         }
-        if (File.Exists(Value("patch")) && PatchMatchesGame(Value("patch"), ebootPath, titleId))
-            args.AddRange(["--game-patch", Value("patch")]);
+        // "Cheats and patches" off starts the game with none of them, whatever is chosen in the file.
+        if (Value("patchesOn") != "0" && File.Exists(Value("patchFile")) && PatchMatchesGame(Value("patchFile"), ebootPath, titleId))
+            args.AddRange(["--game-patch", Value("patchFile")]);
 
         if (!string.IsNullOrWhiteSpace(titleId)) env["KYTY_BC250_TITLE_ID"] = titleId;
         if (Value("KYTY_LOD_STATS_MODE") == "banks") env["KYTY_NATIVE_GPU_LOD_STATS"] = "0";
@@ -610,6 +679,9 @@ internal static class KytyBridge
         if (keptRemap is "0" or "1") env["KYTY_NATIVE_GPU_KEPT_REMAP"] = keptRemap;
         env["KYTYPS5_MENU_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".menu.json";
         env["KYTYPS5_GRAPHICS_SETTINGS"] = ProfileFile(titleId, ebootPath) + ".graphics.json";
+        // Mods: off launches the game without them; a chosen file is passed to the emulator, otherwise it picks the newest.
+        if (Value("modsOn") == "0" || Value("modFile") == "none") env["KYTY_LEONIDA_DISABLE"] = "1";
+        else if (File.Exists(Value("modFile"))) env["KYTY_LEONIDA_MENU"] = Value("modFile");
 
         // Upscaling (after the upstream strip, like the FG mode). The output resolution is the game's own: Kyty
         // reports 4K or, for titles that allow resolution detection, 1080p from the window size. A choice here

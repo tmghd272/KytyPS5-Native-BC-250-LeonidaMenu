@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stands in for kyty_emulator when the desktop UI (Qt) starts a game: it runs the game the same way the gamepad
+# launcher would (your KytyPS5 profile, cheats, patches and mods), instead of the plain emulator command line.
+# The desktop UI's own per-game emulator options are not used.
+set -euo pipefail
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root="$(dirname -- "$here")"
+game=""; prev=""
+for arg in "$@"; do
+    if [[ "$prev" == --game ]]; then game="$arg"; fi
+    prev="$arg"
+done
+# No game: the desktop UI is only asking for the emulator's version text.
+if [[ -z "$game" ]]; then exec "$root/emulator/kyty_emulator_native" "$@"; fi
+plan="$("$root/AppRun" --inspect-launch "$game")"
+exec "$root/bin/python3" -I -c '
+import json, os, sys
+text = sys.argv[1]
+plan = json.loads(text[text.index("{"):])
+env = dict(os.environ)
+for key, value in (plan.get("Environment") or {}).items():
+    if value is None: env.pop(key, None)
+    else: env[key] = str(value)
+exe = plan["Exe"]
+os.execvpe(exe, [exe] + [str(a) for a in plan.get("Arguments") or []], env)
+' "$plan"

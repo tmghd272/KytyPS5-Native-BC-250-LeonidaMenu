@@ -34,6 +34,8 @@ void                     NotifyTrophyUnlocked(std::string_view name, int32_t gra
 // wrapper passes them in KYTY_NOTICE_TITLE / KYTY_NOTICE_TEXT (a line each); they show once the game
 // is up.
 void                     NotifySystemMessage(std::string_view title, std::string_view text);
+// Debug: queue a made-up trophy (F12 in game).
+void                     NotifyTestTrophy();
 
 class SystemOverlay final {
 public:

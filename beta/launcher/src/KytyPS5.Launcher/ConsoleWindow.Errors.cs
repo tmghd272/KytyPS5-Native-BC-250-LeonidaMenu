@@ -52,6 +52,25 @@ internal sealed partial class ConsoleWindow
         }
         layer.Children.Add(center);
 
+        // A game that crashed with cheats or patches on: one button turns them off, without touching any file.
+        if (game is not null)
+        {
+            var stored = KytyBridge.Load(game.TitleId, game.Path);
+            if (stored.GetValueOrDefault("patchesOn", "1") != "0" && File.Exists(stored.GetValueOrDefault("patchFile", "")))
+            {
+                var off = Button("Disable cheats and patches", () => { }, "play");
+                off.Click += (_, _) =>
+                {
+                    try { KytyBridge.UpdateProfile(game.TitleId, game.Path, values => values["patchesOn"] = "0", clearMenuPreferences: false); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { off.Content = "Could not save: " + e.Message; return; }
+                    off.Content = "Cheats and patches disabled";
+                };
+                off.Width = 520; off.Height = 58; off.FontSize = 22; off.CornerRadius = new(29); off.BorderThickness = new(2);
+                off.HorizontalAlignment = HorizontalAlignment.Center; off.VerticalAlignment = VerticalAlignment.Top; off.Margin = new(0, 684, 0, 0);
+                off.HorizontalContentAlignment = HorizontalAlignment.Center; off.VerticalContentAlignment = VerticalAlignment.Center;
+                layer.Children.Add(off); _modalRows.Add([off]);
+            }
+        }
         var ok = Button("OK", CloseModal, "play");
         ok.Width = 325; ok.Height = 65; ok.FontSize = 26; ok.FontWeight = FontWeight.SemiBold; ok.CornerRadius = new(33); ok.BorderThickness = new(3);
         ok.HorizontalAlignment = HorizontalAlignment.Center; ok.VerticalAlignment = VerticalAlignment.Top; ok.Margin = new(0, 762, 0, 0);

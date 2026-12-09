@@ -964,12 +964,21 @@ if(KYTY_COMPAT_LIBM_DIR)
 endif()
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
+set(KYTY_TROPHY_PLATINUM_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-platinum.wav")
 add_custom_target(kyty_trophy_sound
 	COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:kyty_emulator>/assets/sounds"
 	COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_TROPHY_UNLOCK_SOUND}"
 		"$<TARGET_FILE_DIR:kyty_emulator>/assets/sounds/trophy-unlock.wav"
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_trophy_sound)
+if(EXISTS "${KYTY_TROPHY_PLATINUM_SOUND}")
+	add_custom_target(kyty_trophy_platinum_sound
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_TROPHY_PLATINUM_SOUND}"
+			"$<TARGET_FILE_DIR:kyty_emulator>/assets/sounds/trophy-platinum.wav"
+		VERBATIM)
+	add_dependencies(kyty_emulator kyty_trophy_platinum_sound)
+	install(FILES "${KYTY_TROPHY_PLATINUM_SOUND}" DESTINATION assets/sounds)
+endif()
 install(FILES "${KYTY_TROPHY_UNLOCK_SOUND}" DESTINATION assets/sounds)
 
 add_custom_target(kyty_touch_cursors

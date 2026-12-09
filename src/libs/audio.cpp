@@ -590,25 +590,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		port->queue_primed = true;
 	}
 
-	if (blocking && port->queue_primed && min_queued_size != 0) {
-		static const bool rate_enabled = [] {
-			const char* v = std::getenv("KYTY_AUDIO_RATE_CTRL");
-			return v == nullptr || std::strcmp(v, "0") != 0;
-		}();
-		if (rate_enabled) {
-			// Below half the cushion the stream plays up to 7% slower (a small pitch dip), back to normal
-			// speed as the queue refills: a late game thread stretches the sound instead of cutting it.
-			const float low        = static_cast<float>(min_queued_size) * 0.5f;
-			const float have       = static_cast<float>(SDL_GetAudioStreamQueued(port->stream));
-			const float want       = have < low ? 0.93f + 0.07f * (have / low) : 1.0f;
-			const bool  back_to_1x = want >= 1.0f && port->rate != 1.0f;
-			if (back_to_1x || std::fabs(want - port->rate) > 0.004f) {
-				if (SDL_SetAudioStreamFrequencyRatio(port->stream, want)) {
-					port->rate = want;
-				}
-			}
-		}
-	}
+	// A late game thread is never covered by changing the playback speed (no pitch dip). The queue's cushion
+	// (KYTY_AUDIO_LATENCY_MS, default 200 ms) and the raised audio thread priority are what keep it from running dry.
 
 	return true;
 }

@@ -6,7 +6,7 @@ export KYTYPS5_CONFIG_ROOT="${KYTYPS5_CONFIG_ROOT:-${XDG_CONFIG_HOME:-$HOME/.con
 export KYTYPS5_PROFILE_ROOT="${KYTYPS5_PROFILE_ROOT:-$KYTYPS5_CONFIG_ROOT/profiles}"
 export KYTYPS5_DATA_ROOT="${KYTYPS5_DATA_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Beta}"
 export KYTYPS5_CACHE_ROOT="${KYTYPS5_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/KytyPS5-Beta}"
-export KYTYPS5_STATE_ROOT="${KYTYPS5_STATE_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/KytyPS5-Beta}"
+export KYTYPS5_STATE_ROOT="${KYTYPS5_STATE_ROOT:-${KYTYPS5_CONFIG_ROOT:-${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Beta}}"
 export KYTYPS5_AUDIO_ROOT="${KYTYPS5_AUDIO_ROOT:-$KYTYPS5_DATA_ROOT/audio}"
 export KYTYPS5_PATCH_ROOT="$KYTYPS5_DATA_ROOT/runtime/_Patches"
 export KYTYPS5_FFMPEG="$bundle_root/bin/ffmpeg"
@@ -120,6 +120,19 @@ esac
 if [[ "${1:-}" == --runtime ]]; then shift; exec "$bundle_root/runtime-selector.sh" "$@"; fi
 "$bundle_root/bin/python3" "$bundle_root/prepare-runtime.py" --init
 
+# UI mode: the gamepad launcher (default) or the desktop launcher. --desktop / --gamepad choose it and are remembered
+# in $KYTYPS5_CONFIG_ROOT/ui-mode; either UI has a switch and exits with 75 to ask for the other one.
+ui_mode_file="$KYTYPS5_CONFIG_ROOT/ui-mode"
+ui_args=()
+for arg in "$@"; do
+    case "$arg" in
+        --desktop) mkdir -p -- "$KYTYPS5_CONFIG_ROOT"; echo desktop > "$ui_mode_file" ;;
+        --gamepad) mkdir -p -- "$KYTYPS5_CONFIG_ROOT"; echo gamepad > "$ui_mode_file" ;;
+        *) ui_args+=("$arg") ;;
+    esac
+done
+set -- ${ui_args[@]+"${ui_args[@]}"}
+
 # One-shot CLI queries, UI smoke tests, or explicit opt-out run the launcher directly without handoff.
 direct_gui=0
 if [[ "${KYTYPS5_KEEP_GUI_OPEN:-0}" == "1" || -n "${KYTYPS5_UI_SMOKE_DIR:-}" || -n "${KYTYPS5_POINTER_TEST_DIR:-}" ]]; then
@@ -165,11 +178,26 @@ trap 'exit 143' TERM
 while true; do
     rm -f -- "$handoff_dir/handoff.json" "$handoff_dir/launch.sh" "$handoff_dir/meta.json"
     gui_rc=0
+    ui_mode=gamepad
+    if [[ -r "$ui_mode_file" ]]; then read -r ui_mode < "$ui_mode_file" || true; fi
+    if [[ "$ui_mode" == desktop ]]; then
+        if [[ -x "$bundle_root/desktop/launcher" ]]; then
+            KYTYPS5_UI_SWITCH=1 "$bundle_root/desktop/launcher" "$@" &
+            child_pid=$!
+            wait "$child_pid" || gui_rc=$?
+            child_pid=
+            if [[ "$gui_rc" == 75 ]]; then echo gamepad > "$ui_mode_file"; continue; fi
+            exit "$gui_rc"
+        fi
+        echo "[KytyPS5] The desktop UI is not installed ($bundle_root/desktop/launcher); using the gamepad UI." >&2
+    fi
     KYTYPS5_HANDOFF_DIR="$handoff_dir" \
         "$bundle_root/runtime/run-elf" "$bundle_root/dotnet/dotnet" "$bundle_root/launcher/KytyPS5.dll" "$@" &
     child_pid=$!
     wait "$child_pid" || gui_rc=$?
     child_pid=
+
+    if [[ "$gui_rc" == 75 ]]; then echo desktop > "$ui_mode_file"; continue; fi
 
     if [[ ! -f "$handoff_dir/handoff.json" ]]; then
         exit "$gui_rc"

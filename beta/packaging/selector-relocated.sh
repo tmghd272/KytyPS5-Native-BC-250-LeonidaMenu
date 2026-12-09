@@ -84,6 +84,7 @@ if [[ "$mode" == "upstream" ]]; then
     # native backend. The game's native GPU path selects its own defaults.
     while IFS= read -r name; do
         case "$name" in
+            KYTY_LEONIDA_*) ;;
             KYTY_*|ENABLE_LSFGVK|LSFGVK_*) unset "$name" ;;
         esac
     done < <(compgen -e)

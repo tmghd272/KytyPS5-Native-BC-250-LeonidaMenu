@@ -36,7 +36,7 @@ internal sealed partial class ConsoleWindow
         ("Upscaling", "Upscaling & Frame Generation", "↗", "Resolution scaling and frame generation"),
         ("Audio", "Audio & Controller", "♪", "Sound output and controller options"),
         ("Network", "Network", "◎", "Online and network options"),
-        ("Cheats", "Cheats & Patches", "✧", "Cheats, game patches and add-on content"),
+        ("Cheats", "Cheats & Patches", "✧", "Cheats, game patches, mods and add-on content"),
         ("Performance", "Performance Profiles", "◇", "Emulator performance profile"),
         ("Debug", "Debug", "✱", "Logging, validation and capture tools"),
         ("Developer", "Advanced", "⌘", "Emulator backend, kernel and renderer options"),
@@ -421,7 +421,7 @@ internal sealed partial class ConsoleWindow
             case "Cheats":
                 return _settingsGame is null
                     ? [Section("Cheats", AddCheats)]
-                    : [Section("Cheats", AddCheats), Section("Patches", c => AddOptions(c, ["patch", "addcont"]))];
+                    : [Section("Cheats", AddCheats), Section("Patches", AddPatchPaths), Section("Mods", AddMods)];
             case "Performance": return [Section("Performance", AddPerformanceProfiles)];
             case "Debug":
                 return [Section("Debugging", c => AddOptions(c, ["validation", "shaderValidate", "gpuAssist", "commandDump", "debugDump", "profile", "spirvPrint", "renderdoc"])),
@@ -672,11 +672,37 @@ internal sealed partial class ConsoleWindow
 
     private void EditOption(string id, string title)
     {
-        EditText(title, _values.GetValueOrDefault(id, ""), value =>
+        void Apply(string value) { SaveValue(id, value); SetCategory(_category); Focus(_rows.FirstOrDefault()); }
+        if (id is "patch" or "addcont" or "shaderFolder" or "bufferFolder" or "printfFolder")
         {
-            SaveValue(id, value); SetCategory(_category); Focus(_rows.FirstOrDefault());
-        }, id is "keymap" or "extraArguments" or "extraEnvironment",
-            id is "patch" or "addcont" or "shaderFolder" or "bufferFolder" or "printfFolder");
+            // Paths are chosen in the same folder browser as Add Games, not typed on the on-screen keyboard.
+            var current = _values.GetValueOrDefault(id, "");
+            var start = Directory.Exists(current) ? current : System.IO.Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(start) || !Directory.Exists(start))
+                start = id == "patch" && Directory.Exists(KytyBridge.PatchWriteRoot()) ? KytyBridge.PatchWriteRoot()
+                    : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            BrowseFolder(start, Apply, files: true);
+            return;
+        }
+        EditText(title, _values.GetValueOrDefault(id, ""), Apply, id is "keymap" or "extraArguments" or "extraEnvironment");
+    }
+
+    /// <summary>Patches: the path override, the DLC folder, and which patch file is actually in use.</summary>
+    private void AddPatchPaths(StackPanel content)
+    {
+        AddOptions(content, ["patch", "addcont"]);
+        var inUse = _values.GetValueOrDefault("patchFile", "");
+        var chosen = _values.GetValueOrDefault("patch", "");
+        content.Children.Add(Setting("Patch file in use", inUse.Length > 0 ? inUse : "None",
+            chosen.Length > 0 && chosen != inUse
+                ? "The path above is not usable for this game, so the matching file in " + KytyBridge.PatchWriteRoot() + " is used instead."
+                : "Looked up by the game's title ID and version in " + KytyBridge.PatchWriteRoot() + " unless a path is set above.", interactive: false));
+        if (chosen.Length > 0)
+        {
+            var clear = Setting("Use the patches folder", "Clear path", "Forget the path above and look in " + KytyBridge.PatchWriteRoot() + " again.");
+            clear.Click += (_, _) => { SaveValue("patch", ""); SetCategory(_category); Focus(_rows.FirstOrDefault()); };
+            content.Children.Add(clear);
+        }
     }
 
     private void AddGameGraphics(StackPanel content)
@@ -717,7 +743,7 @@ internal sealed partial class ConsoleWindow
         }
 
         var runtimeStatus = GameGraphicsSettings.LoadRuntimeStatus(profile, configPath);
-        var conflicts = GameGraphicsSettings.DetectConflicts(profile, _values.GetValueOrDefault("patch"));
+        var conflicts = GameGraphicsSettings.DetectConflicts(profile, _values.GetValueOrDefault("patchFile"));
         var hasLastWorking = File.Exists(GameGraphicsSettings.LastWorkingPath(configPath));
         var hasPendingRestart = profile.Settings.Any(def =>
             def.ApplyMode != GraphicsApplyMode.Live &&
@@ -1070,16 +1096,55 @@ internal sealed partial class ConsoleWindow
             };
             content.Children.Add(manage); return;
         }
-        var controls = new KytyCheatControls(_settingsGame?.TitleId, _settingsGame?.Path, _values.GetValueOrDefault("patch"));
+        var controls = new KytyCheatControls(_settingsGame?.TitleId, _settingsGame?.Path, _values.GetValueOrDefault("patchFile"));
         var stack = (controls.Tab.Content as ScrollViewer)?.Content as StackPanel;
         if (stack is null) return;
+        var applyOn = _values.GetValueOrDefault("patchesOn", "1") != "0";
+        // The master switch is saved at once, like the cheat toggles below. Off = the game starts with no cheats or
+        // patches at all, which is the way out after a crash without touching any file.
+        var master = Setting("Cheats and patches", applyOn ? "On" : "Off",
+            "Turn off to launch this game without any cheats or patches. Your selections are kept.");
         var choices = stack.Children.OfType<CheckBox>().ToList();
+        var summary = Note("");
+        var cheatRows = new List<(CheckBox Box, Button Row)>();
+        // Toggling changes the rows in place. Rebuilding the page would throw the scroll position back to the top.
+        void Refresh()
+        {
+            foreach (var (box, row) in cheatRows) UpdateRowValue(row, box.IsChecked == true ? "On" : "Off");
+            UpdateRowValue(master, applyOn ? "On" : "Off");
+            if (summary.Child is TextBlock text)
+                text.Text = applyOn
+                    ? $"{controls.EnabledCount} of {choices.Count} enabled. Changes apply on the next launch."
+                    : "Cheats and patches are disabled for this game. Turn them back on to use your selections.";
+        }
+        void ToggleMaster(int direction)
+        {
+            using var operation = _audio.Sounds.Operation();
+            var next = applyOn ? "0" : "1";
+            try { KytyBridge.UpdateProfile(_settingsGame!.TitleId, _settingsGame.Path, values => values["patchesOn"] = next, clearMenuPreferences: false); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { Message("Could not save setting", e.Message); return; }
+            _values = LoadValues();
+            applyOn = next == "1";
+            _audio.Sounds.Request(applyOn ? UiSound.Enable : UiSound.Disable);
+            Refresh();
+        }
+        master.Click += (_, _) => ToggleMaster(1); _adjust[master] = ToggleMaster; content.Children.Add(master);
         if (choices.Count == 0)
         {
             foreach (var text in stack.Children.OfType<TextBlock>().Skip(1)) content.Children.Add(Note(text.Text ?? ""));
             return;
         }
-        content.Children.Add(Note("Cheat changes are saved for the next launch. Multi-byte hooks require a full game restart."));
+        content.Children.Add(summary);
+        var clear = Setting("Reset to default", "", "Disables every cheat and patch for this game.");
+        clear.Click += (_, _) =>
+        {
+            using var operation = _audio.Sounds.Operation();
+            controls.SetAll(false);
+            if (!controls.Save(out var error)) { Message("Could not save cheats", error); Refresh(); return; }
+            _audio.Sounds.Request(UiSound.Disable);
+            Refresh();
+        };
+        content.Children.Add(clear);
         foreach (var check in choices)
         {
             var row = Setting(check.Content?.ToString() ?? "Cheat", check.IsChecked == true ? "On" : "Off");
@@ -1087,12 +1152,89 @@ internal sealed partial class ConsoleWindow
             {
                 using var operation = _audio.Sounds.Operation();
                 check.IsChecked = check.IsChecked != true;
+                if (!controls.Save(out var error))
+                {
+                    Message("Could not save cheats", error);
+                    check.IsChecked = check.IsChecked != true; Refresh(); return;
+                }
                 _audio.Sounds.Request(check.IsChecked == true ? UiSound.Enable : UiSound.Disable);
-                if (!controls.Save(out var error)) { Message("Could not save cheats", error); return; }
-                var index = _rows.IndexOf(row); SetCategory(_category); Focus(_rows.ElementAtOrDefault(index));
+                Refresh();
             }
             row.Click += (_, _) => Toggle(1); _adjust[row] = Toggle; content.Children.Add(row);
+            cheatRows.Add((check, row));
         }
+        Refresh();
+    }
+
+    // Mods are program files (.elf) the emulator loads into the game, such as the Leonida menu. They live in the mods
+    // folder next to the user's patches. A choice is saved at once; nothing is deleted or rewritten.
+    private void AddMods(StackPanel content)
+    {
+        if (_settingsGame is null) { content.Children.Add(Note("Mods are set per game. Open a game's settings to manage them.")); return; }
+        var game = _settingsGame;
+        var folder = KytyBridge.ModsFolder();
+        var files = KytyBridge.FindMods();
+        var modsOn = _values.GetValueOrDefault("modsOn", "1") != "0";
+        var chosen = _values.GetValueOrDefault("modFile", "");
+        if (chosen != "none" && !files.Contains(chosen)) chosen = "";
+        string Effective() => chosen == "none" ? "" : chosen.Length > 0 ? chosen : files.FirstOrDefault() ?? "";
+        void Save(string key, string value)
+        {
+            KytyBridge.UpdateProfile(game.TitleId, game.Path, values => values[key] = value, clearMenuPreferences: false);
+            _values = LoadValues();
+        }
+        var master = Setting("Mods", modsOn ? "On" : "Off", "Turn off to launch this game without any mods. Your selection is kept.");
+        var summary = Note("");
+        var rows = new List<(string Path, Button Row)>();
+        void Refresh()
+        {
+            foreach (var (path, row) in rows) UpdateRowValue(row, path == Effective() ? "On" : "Off");
+            UpdateRowValue(master, modsOn ? "On" : "Off");
+            if (summary.Child is TextBlock text)
+                text.Text = !modsOn ? "Mods are disabled for this game."
+                    : files.Count == 0 ? "No mods found. Put mod files (.elf) in " + folder
+                    : game.TitleId != "PPSA38500" ? "Only Grand Theft Auto VI loads mods at the moment."
+                    : "One mod is loaded at a time, so turning one on turns the others off. Changes apply on the next launch.";
+        }
+        master.Click += (_, _) => ToggleMaster(1); _adjust[master] = ToggleMaster; content.Children.Add(master);
+        void ToggleMaster(int direction)
+        {
+            using var operation = _audio.Sounds.Operation();
+            try { Save("modsOn", modsOn ? "0" : "1"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { Message("Could not save setting", e.Message); return; }
+            modsOn = _values.GetValueOrDefault("modsOn", "1") != "0";
+            _audio.Sounds.Request(modsOn ? UiSound.Enable : UiSound.Disable);
+            Refresh();
+        }
+        content.Children.Add(summary);
+        foreach (var path in files)
+        {
+            var file = path;
+            var info = new FileInfo(file);
+            var row = Setting(Path.GetFileNameWithoutExtension(file), "Off", $"{info.Length / 1048576.0:0.#} MB  /  {info.LastWriteTime:yyyy-MM-dd}" + (file == files[0] ? "  /  newest" : ""));
+            void Choose(int direction)
+            {
+                using var operation = _audio.Sounds.Operation();
+                var turnOff = Effective() == file;
+                try { Save("modFile", turnOff ? "none" : file == files[0] ? "" : file); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { Message("Could not save setting", e.Message); return; }
+                chosen = _values.GetValueOrDefault("modFile", "");
+                if (chosen != "none" && !files.Contains(chosen)) chosen = "";
+                modsOn = _values.GetValueOrDefault("modsOn", "1") != "0";
+                _audio.Sounds.Request(turnOff ? UiSound.Disable : UiSound.Enable);
+                Refresh();
+            }
+            row.Click += (_, _) => Choose(1); _adjust[row] = Choose; content.Children.Add(row);
+            rows.Add((file, row));
+        }
+        var open = Setting("Open mods folder", "", folder);
+        open.Click += (_, _) =>
+        {
+            try { Directory.CreateDirectory(folder); Process.Start(new ProcessStartInfo("xdg-open", folder) { UseShellExecute = false }); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Message("Could not open folder", e.Message); }
+        };
+        content.Children.Add(open);
+        Refresh();
     }
 
     private void AddAbout(StackPanel content)
@@ -1145,6 +1287,14 @@ internal sealed partial class ConsoleWindow
         var add = Setting("Add a game folder", "Browse", "Choose a game install or a folder containing game installs.");
         add.Click += (_, _) => BrowseFolder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), AddFolder); content.Children.Add(add);
         var refresh = Setting("Refresh library", "Scan folders"); refresh.Click += async (_, _) => await ReloadLibrary(); content.Children.Add(refresh);
+        // The start-up script (AppRun) opens the other UI when this one exits with 75. Shown only when it is installed.
+        if (File.Exists(System.IO.Path.Combine(Environment.GetEnvironmentVariable("KYTYPS5_BUNDLE_ROOT") ?? "", "desktop", "launcher")))
+        {
+            var desktop = Setting("Switch to desktop UI", "", "Closes this launcher and opens the desktop one, which has a button to switch back.");
+            desktop.Click += (_, _) => Confirm("Switch to desktop UI?", "This launcher closes and the desktop UI opens. You can switch back from there.", "Switch",
+                () => { _closing = true; Environment.ExitCode = 75; Close(); });
+            content.Children.Add(desktop);
+        }
         foreach (var folder in _preferences.GameFolders)
         {
             var row = Setting(System.IO.Path.GetFileName(folder), "Remove folder", folder);
@@ -1346,7 +1496,7 @@ internal sealed partial class ConsoleWindow
         "KYTY_NATIVE_GPU_SKIP_PS" => "Demon's Souls only. Checked against the exact installed game version.",
         "KYTY_DEMONS_SCREAM_ASSERT_RECOVERY" => "Selects the separate recovery build for Demon's Souls.",
         "keymap" => "One Control=Input mapping per line.",
-        "patch" => "Only a JSON or PS Patch System XML patch matching this game's title ID and version is applied. XML choices are saved in-game for the next launch.",
+        "patch" => "Only a JSON or PS Patch System XML patch matching this game's title ID and version is applied. Leave it empty to use the matching file in ~/.config/KytyPS5-Beta/patches. Choices are saved here or in-game for the next launch.",
         "volume" => "DualSense built-in speaker level.", "vibration" => "DualSense vibration strength.",
         "fg_mode" => "Fixed doubles presentation FPS. Adaptive targets 60 FPS. Requires your Steam copy of Lossless Scaling and takes precedence over native frame generation.",
         _ => "",

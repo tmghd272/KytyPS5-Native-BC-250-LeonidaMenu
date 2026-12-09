@@ -66,7 +66,7 @@ def startup_evidence(log_dir):
 
 def report():
     state = Path(os.environ.get('KYTYPS5_STATE_ROOT') or
-                 Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'KytyPS5-Beta')
+                 Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'KytyPS5-Beta')
     data_root = Path(os.environ.get('KYTYPS5_DATA_ROOT') or
                      Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'KytyPS5-Beta')
     data = {'version': read(BUNDLE / 'VERSION'), 'os': read('/etc/os-release'), 'kernel': platform.release(),

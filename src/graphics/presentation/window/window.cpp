@@ -500,6 +500,11 @@ void WindowContext::ProcessEvent(double time_s) {
 					Controller::CycleKeyboardPlayer();
 				}
 				return;
+			case SDLK_F12: // temporary: pop up a made-up trophy to check the toast and its sound
+				if (pressed) {
+					NotifyTestTrophy();
+				}
+				return;
 			case SDLK_F9: // BC-250 native GPU shadow path: show native or Vulkan frames
 				if (pressed) {
 					NativeGpu::ShadowToggleNativeFrames();

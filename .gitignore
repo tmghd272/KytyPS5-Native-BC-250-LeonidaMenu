@@ -15,3 +15,8 @@ build-fast/
 *.zar
 *.log
 LeonidaLoader_*.elf
+
+# .NET build output and package cache
+beta/launcher/.packages/
+beta/launcher/artifacts/
+launcher-publish/

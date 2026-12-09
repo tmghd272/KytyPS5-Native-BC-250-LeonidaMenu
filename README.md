@@ -399,12 +399,11 @@ The doctor reads CPU and GPU information, render and KFD access, kernel capabili
 
 | Location with default XDG paths | Contents |
 |---|---|
-| `~/.config/KytyPS5-Beta` | Library settings, profiles, and per-game selections |
+| `~/.config/KytyPS5-Beta` | Library settings, profiles, per-game selections, mods, patches and launch logs |
 | `~/.local/share/KytyPS5-Beta/runtime/_SaveData` | Consolidated game saves |
 | `~/.local/share/KytyPS5-Beta/reference-runtime` | Per-reference writable game data |
 | `~/.local/share/KytyPS5-Beta` | Patches, auxiliary data and optional graphics imports |
 | `~/.cache/KytyPS5-Beta` | Archive metadata and artwork cache |
-| `~/.local/state/KytyPS5-Beta` | Launch logs and diagnostic state |
 
 The active XDG variables override these defaults. To update, quit the launcher and replace the AppImage or extracted directory. Keep the XDG directories to retain your choices and saves. The launcher, library and core work offline with local game data and an already configured host. Optional setup is separate.
 
