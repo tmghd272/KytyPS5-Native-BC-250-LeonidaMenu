@@ -2,6 +2,8 @@
 
 A fork of KytyPS5 Native for the **AMD BC-250 on Linux**, built to run **GTA VI (`PPSA38500`)** well. On top of the emulator it adds a controller-first launcher with a PS5-style interface, a tabbed in-game menu, and a loader for the **Leonida** in-game mod menu.
 
+> **Game version:** the emulator fixes, the in-game menu defaults and the Leonida menu loader are mainly optimised and tested for **GTA VI `PPSA38500` version `01.002.001`**. Other versions may run, but the Leonida loader finds its hooks by pattern for this build and the bundled patches are version-checked, so results on other versions can differ.
+
 The emulator itself is the work of the projects listed under [Credits and licence](#credits-and-licence). This repo adds the BC-250 fixes, the launcher and menu work, and the mod menu loader.
 
 ## What is in this repo
@@ -76,6 +78,8 @@ Open it during play with **Start + Back** (Options + Create on a DualSense) or *
 **LB/RB** change tabs. **A** picks a row and **Left/Right** change its value. **A** keeps the change and **B** undoes it. On the Graphics tab **X** applies and **Y** saves. The button prompts at the bottom of the menu follow the connected pad, as in the launcher.
 
 ## Leonida mod menu
+
+The loader is tested with GTA VI version `01.002.001` (`PPSA38500`); the game's hook locations differ between versions, so a different version may not hook.
 
 The loader reads the menu payload into the game's memory, fills in its imports and hooks it once the game has finished initialising. It only runs for `PPSA38500`; for any other title it does nothing. It works with menu v0.5b and v0.6, and accepts either a loose `leonida_menu.elf` or the `LeonidaLoader_*.elf` that ships with each menu release. If both are present the `LeonidaLoader_*.elf` is used, since it carries the menu's data files with it. Updating the menu is just a matter of replacing that file.
 
