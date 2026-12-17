@@ -3,6 +3,7 @@
 #include "libs/ajm/aac_decoder.h"
 #include "libs/acm.h"
 #include "libs/audio3d.h"
+#include "libs/audioPropagation.h"
 #include "libs/audio.h"
 #include "libs/ngs2.h"
 #include "libs/libs.h"
@@ -88,36 +89,62 @@ static int32_t KYTY_SYSV_ABI AudioPropagationSourceCreate(
 }
 
 static int32_t KYTY_SYSV_ABI
-AudioPropagationSourceSetAttributes(AudioPropagationHandle /*source_handle*/,
-                                    const void* /*attributes*/, uint32_t /*num_attributes*/) {
+AudioPropagationSourceDestroy(AudioPropagationHandle source_handle) {
 	PRINT_NAME();
+
+	Audio::Propagation::SourceDestroy(source_handle);
 
 	return 0;
 }
 
 static int32_t KYTY_SYSV_ABI
-AudioPropagationSourceGetAudioPath(AudioPropagationHandle /*source_handle*/, uint32_t /*id*/,
+AudioPropagationSourceSetAttributes(AudioPropagationHandle source_handle,
+                                    const void* attributes, uint32_t num_attributes) {
+	PRINT_NAME();
+
+	if (Audio::Propagation::Enabled()) {
+		Audio::Propagation::SourceSetAttributes(
+		    source_handle, static_cast<const Audio::Propagation::Attribute*>(attributes), num_attributes);
+	}
+
+	return 0;
+}
+
+static int32_t KYTY_SYSV_ABI
+AudioPropagationSourceGetAudioPath(AudioPropagationHandle source_handle, uint32_t id,
                                    AudioPropagationHandle* out_path_handle) {
 	PRINT_NAME();
 
+	// On: the same handle for the same (source, path) every time, so SetAudioPath knows where a path belongs.
+	// Off (KYTY_AUDIO_PROPAGATION=0, diagnosis only): a fresh counter handle.
 	if (out_path_handle != nullptr) {
-		*out_path_handle = AudioPropagationNextHandle();
+		*out_path_handle = Audio::Propagation::Enabled() ? Audio::Propagation::PathHandle(source_handle, id)
+		                                                 : AudioPropagationNextHandle();
 	}
 
 	return 0;
 }
 
 static int32_t KYTY_SYSV_ABI AudioPropagationSourceSetAudioPath(
-    AudioPropagationHandle /*path_handle*/, const void* /*path*/, float /*gain*/) {
+    AudioPropagationHandle path_handle, const void* path, float gain) {
 	PRINT_NAME();
+
+	if (Audio::Propagation::Enabled()) {
+		Audio::Propagation::SourceSetAudioPath(path_handle, static_cast<const Audio::Propagation::Path*>(path), gain);
+	}
 
 	return 0;
 }
 
 static int32_t KYTY_SYSV_ABI AudioPropagationSourceRender(AudioPropagationHandle /*system_handle*/,
-                                                          void* /*render_info*/,
-                                                          uint32_t /*num_sources*/) {
+                                                          void* render_info,
+                                                          uint32_t num_sources) {
 	PRINT_NAME();
+
+	// Off (KYTY_AUDIO_PROPAGATION=0, diagnosis only): the bus keeps what the game put there.
+	if (Audio::Propagation::Enabled()) {
+		Audio::Propagation::SourceRender(static_cast<const Audio::Propagation::RenderInfo*>(render_info), num_sources);
+	}
 
 	return 0;
 }
@@ -158,6 +185,7 @@ LIB_DEFINE(InitAudio_1_AudioPropagation) {
 	LIB_FUNC("aNEqtSHdUSo", LibAudioPropagation::AudioPropagationSystemCreate);
 	LIB_FUNC("8bI5h8req30", LibAudioPropagation::AudioPropagationRoomCreate);
 	LIB_FUNC("d84otraxt2s", LibAudioPropagation::AudioPropagationSourceCreate);
+	LIB_FUNC("wkseM3LWPuc", LibAudioPropagation::AudioPropagationSourceDestroy);
 	LIB_FUNC("-wsUTr31yeg", LibAudioPropagation::AudioPropagationSourceSetAttributes);
 	LIB_FUNC("eEeKqFeNI3o", LibAudioPropagation::AudioPropagationSourceGetAudioPath);
 	LIB_FUNC("tKSmk2JsMAA", LibAudioPropagation::AudioPropagationSourceSetAudioPath);

@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import resource
 import struct
 import subprocess
 import sys
@@ -134,8 +135,59 @@ def report():
     data['kfd_topology'] = kfd_topology
     data['driver_parameters'] = {name: value for name in
         ('sched_policy', 'vm_update_mode', 'cwsr_enable', 'bc250_gfx_queues', 'bc250_gfx_eop_events',
-         'bc250_mtype_rw', 'bc250_prt_remainder', 'bc250_va_defer_tlb_flush', 'bc250_tlb_flush_type')
+         'bc250_mtype_rw', 'bc250_prt_remainder', 'bc250_va_defer_tlb_flush', 'bc250_tlb_flush_type',
+         'bc250_vm_flush')
         if (value := read(Path('/sys/module/amdgpu/parameters') / name))}
+    if (ttm_pages := read('/sys/module/ttm/parameters/pages_limit')):
+        data['driver_parameters']['ttm.pages_limit'] = ttm_pages
+
+    # Read-only MastaG bc250-fixes 1-6 & BC-250 variant audit (never modifies system policy)
+    sys_root = Path(os.environ.get('KYTYPS5_DOCTOR_SYS_ROOT', '/sys'))
+    proc_root = Path(os.environ.get('KYTYPS5_DOCTOR_PROC_ROOT', '/proc'))
+    etc_root = Path(os.environ.get('KYTYPS5_DOCTOR_ETC_ROOT', '/etc'))
+    min_ttl = read(sys_root / 'kernel/mm/lru_gen/min_ttl_ms')
+    compact_unevict = read(proc_root / 'sys/vm/compact_unevictable_allowed')
+    try:
+        memlock_soft, memlock_hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    except (OSError, ValueError):
+        memlock_soft, memlock_hard = 0, 0
+    memlock_ok = (memlock_hard == resource.RLIM_INFINITY) or (memlock_hard >= 64 * 1024 * 1024)
+    logical_cpus = data['cpu']['available_logical_cpus']
+    cpu_variant = {12: '12T (6C/12T BC-250)', 14: '14T (7C/14T BC-250)', 16: '16T (PS5-class)'}.get(
+        logical_cpus, f'{logical_cpus}T')
+    gov_cfg_exists = (etc_root / 'cyan-skillfish-governor-smu/config.toml').is_file() or (
+        etc_root / 'cyan-skillfish-governor/config.toml').is_file()
+    gov_dbus = command('busctl', '--system', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                       'org.freedesktop.DBus', 'NameHasOwner', 's', 'com.cyanskillfish.Governor')
+    ksoftirqd_unit = Path('/usr/lib/systemd/system/bc250-ksoftirqd-rt.service').is_file()
+    bc250_fixes = {
+        'mglru_min_ttl_ms': {'value': min_ttl or 'unavailable', 'recommended': '0',
+                             'ok': (min_ttl == '0') if min_ttl else None,
+                             'reason': 'CachyOS defaults MGLRU min_ttl_ms=100, which can trigger premature kswapd OOM kills on 16 GiB BC-250.'},
+        'compact_unevictable_allowed': {'value': compact_unevict or 'unavailable', 'recommended': '0',
+                                        'ok': (compact_unevict == '0') if compact_unevict else None,
+                                        'reason': 'Required so kernel compaction does not migrate mlock2 external GPU userptr ranges and evict KFD queues.'},
+        'rlimit_memlock': {'soft': memlock_soft, 'hard': memlock_hard, 'ok': memlock_ok,
+                           'reason': 'mlock2 external GPU ranges need >= 64 MiB hard RLIMIT_MEMLOCK (or unlimited).'},
+        'bc250_ksoftirqd_rt_service': {'installed': ksoftirqd_unit,
+                                       'reason': 'Only needed if KYTY_THREAD_RT=1 is enabled; default KYTY_THREAD_RT=0 does not require it.'},
+        'run_host_symlink': {'present': Path('/run/host').exists()},
+        'cpu_variant': cpu_variant,
+        'governor': {'dbus_active': 'true' in gov_dbus.lower(), 'config_present': gov_cfg_exists},
+    }
+    data['bc250_fixes'] = bc250_fixes
+    if min_ttl and min_ttl != '0':
+        data['warnings'].append(
+            f'MGLRU min_ttl_ms is {min_ttl} (recommended: 0 via bc250-fixes tmpfiles.d to avoid premature OOM kills).')
+    if compact_unevict and compact_unevict != '0':
+        data['warnings'].append(
+            f'vm.compact_unevictable_allowed is {compact_unevict} (recommended: 0 via sysctl to protect mlock2 GPU userptr ranges).')
+    if not memlock_ok:
+        data['warnings'].append(
+            'Hard RLIMIT_MEMLOCK is below 64 MiB; external GPU mlock2 ranges may remain unlocked.')
+    if logical_cpus < 16:
+        data['notes'].append(
+            f'Detected {cpu_variant}; KytyPS5 HostCpus guard automatically keeps title affinity safe without 16T pinning.')
     vulkan = command('vulkaninfo', '--summary')
     data['vulkan'] = [line.strip() for line in vulkan.splitlines()
                        if re.match(r'^\s*(Vulkan Instance Version|deviceName|driverName|driverInfo|apiVersion)', line)]
@@ -164,6 +216,7 @@ def report():
                         'zswap_helper': zswap_helper,
                         'proton': (data_root / 'upscalers/proton/bin/wine').is_file(),
                         'hlx_fsr4': (data_root / 'upscalers/dlls/hlx/amd_fidelityfx_upscaler_vk.dll').is_file(),
+                        'hlx_fsr4_full': (data_root / 'upscalers/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll').is_file(),
                         'hlx_dlss': (data_root / 'upscalers/dlls/hlx-dlss/helixsr.dll').is_file(),
                         'lossless_import': (data_root / 'lossless/Lossless.dll').is_file()}
     data['notes'].append('SDL reports controller and audio availability in the launcher Audio & Controller settings.')
@@ -180,8 +233,10 @@ if __name__ == '__main__':
         for item in data['checks']:
             print(('PASS ' if item['ok'] else 'FAIL ') + item['name'] + ': ' + item['detail'])
         for key in ('cpu', 'memory', 'swap', 'schedulers', 'render_devices', 'kfd_topology', 'driver_parameters',
-                    'vulkan', 'display', 'audio', 'optional', 'startup_evidence'):
+                    'bc250_fixes', 'vulkan', 'display', 'audio', 'optional', 'startup_evidence'):
             print(key.replace('_', ' ') + ': ' + json.dumps(data[key], ensure_ascii=False))
+        for warn in data['warnings']:
+            print('WARN ' + warn)
         for note in data['notes']:
             print('INFO ' + note)
     sys.exit(0 if data['ok'] else 1)

@@ -1,5 +1,5 @@
 // Frame generation guides, reduced: game depth + motion vectors (their own T#s) -> linear R32F depth and
-// packed R16G16F motion at 1/f of the render size, so frame interpolation (and its memory) works at <= 720p.
+// packed R16G16F motion at 1/f of the render size. The interpolation display size is independent of these guides.
 // Each output pixel takes the NEAREST depth of its f x f block (inverted depth: the largest value, as Yotei's
 // FSR3 context flags say) and the motion vector at that same pixel, as FSR's own depth dilation would.
 // Fast paths:

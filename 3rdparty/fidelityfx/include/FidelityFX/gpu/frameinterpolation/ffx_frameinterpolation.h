@@ -26,7 +26,6 @@
 struct InterpolationSourceColor
 {
     FfxFloat32x3 fRaw;
-    FfxFloat32x3 fLinear;
     FfxFloat32   fBilinearWeightSum;
 };
 
@@ -34,7 +33,6 @@ InterpolationSourceColor NewInterpolationSourceColor()
 {
     InterpolationSourceColor c;
     c.fRaw = FfxFloat32x3(0.0, 0.0, 0.0);
-    c.fLinear = FfxFloat32x3(0.0, 0.0, 0.0);
     c.fBilinearWeightSum = 0.0;
     return c;
 }
@@ -53,23 +51,27 @@ InterpolationSourceColor SampleTextureBilinear(FfxBoolean isCurrent, FfxFloat32x
         const FfxInt32x2 iOffset = bilinearInfo.iOffsets[iSampleIndex];
         const FfxInt32x2 iSamplePos = bilinearInfo.iBasePos + iOffset;
 
-        if (IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize()))
-        {
-            FfxFloat32 fWeight = bilinearInfo.fWeights[iSampleIndex];
-
-            if (isCurrent)
-                fColor += LoadCurrentBackbuffer(iSamplePos).rgb * fWeight;
-            else
-                fColor += LoadPreviousBackbuffer(iSamplePos).rgb * fWeight;
-            fWeightSum += fWeight;
-        }
+        // Kyty: issue the four independent fetches without divergent branches.
+        // Invalid taps read a safe in-bounds texel, then select zero for both the
+        // color and the weight: an HDR texel at (0,0) may be Inf/NaN, and NaN*0 is
+        // NaN. Inside taps keep the original FP32 fma(c, w, sum) and the edge
+        // renormalization (no sampler rounding).
+        const FfxBoolean inside = IsInRect(iSamplePos, InterpolationRectBase(), InterpolationRectSize());
+        const FfxInt32x2 pos = inside ? iSamplePos : FfxInt32x2(0, 0);
+        const FfxFloat32 fWeight = inside ? bilinearInfo.fWeights[iSampleIndex] : 0.0f;
+        FfxFloat32x3 fTap;
+        if (isCurrent)
+            fTap = LoadCurrentBackbuffer(pos).rgb;
+        else
+            fTap = LoadPreviousBackbuffer(pos).rgb;
+        fColor += (inside ? fTap : FfxFloat32x3(0.0f, 0.0f, 0.0f)) * fWeight;
+        fWeightSum += fWeight;
     }
 
     //normalize colors
     fColor = (fWeightSum != 0.0f) ? fColor / fWeightSum : FfxFloat32x3(0.0f, 0.0f, 0.0f);
 
     result.fRaw               = fColor;
-    result.fLinear            = RawRGBToLinear(fColor);
     result.fBilinearWeightSum = fWeightSum;
 
     return result;
@@ -284,9 +286,8 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
                     {
                         const FfxFloat32x2 fMove = gameMv.fMotionVector * (iSide == 0 ? KytyPrevScale() : -KytyCurScale());
                         const FfxFloat32x2 fUvS  = clamp(fUvInInterpolationRect + fMove + fOff * fStep, FfxFloat32x2(0.0f, 0.0f), FfxFloat32x2(0.999f, 0.999f));
-                        VectorFieldEntry there;
-                        LoadInpaintedGameFieldMv(fUvS, there);
-                        const FfxFloat32x2 fThere = 2.0f * there.fMotionVector * fUvLetterBoxScale * fDisp * (1080.0f / fDisp.y);
+                        const FfxFloat32x2 fThereMv = LoadInpaintedGameFieldMvVec(fUvS);
+                        const FfxFloat32x2 fThere = 2.0f * fThereMv * fUvLetterBoxScale * fDisp * (1080.0f / fDisp.y);
                         const FfxFloat32   fW     = ffxSaturate((length(fThere - fFull) - 0.35f * fMag) / (0.35f * fMag + 4.0f))
                                                * (1.0f - ffxSaturate((length(fThere) - 0.2f * fMag) / (0.2f * fMag + 1.0f)));
                         if (iSide == 0)

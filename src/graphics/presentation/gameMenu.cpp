@@ -126,7 +126,7 @@ void SaveMenuChoice() {
 		return;
 	}
 	using namespace NativeUpscaler;
-	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e"};
+	static const char* const kUpscaler[] = {"game", "hlx_fsr4", "hlx_dlss_e", "hlx_fsr4_full"};
 	static_assert(std::size(kUpscaler) == static_cast<size_t>(UpscalerKind::Count));
 	const auto  fg  = FrameGen();
 	const char* fgs = fg == FrameGenMode::Off ? "off" : fg == FrameGenMode::Fsr3Dynamic ? "fsr3_dynamic" : "fsr3";
@@ -157,7 +157,7 @@ void StepUpscaling(int item, int step) {
 		return;
 	}
 	auto s     = CurrentSettings();
-	const int n = static_cast<int>(UpscalerKind::Count); // Game FSR3 -> HLX FSR 4 -> HLX DLSS (Model E) -> ...
+	const int n = static_cast<int>(UpscalerKind::HlxFull); // Game -> HLX FSR 4 -> HLX DLSS; HLX FSR 4 Full stays opt-in (env)
 	s.upscaler  = static_cast<UpscalerKind>((static_cast<int>(s.upscaler) + (step < 0 ? n - 1 : 1)) % n);
 	ApplySettings(s);
 	SaveMenuChoice();

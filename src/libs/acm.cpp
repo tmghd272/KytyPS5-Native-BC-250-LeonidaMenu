@@ -12,17 +12,23 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
-#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <new>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace Libs::Audio {
 
@@ -42,6 +48,7 @@ struct AcmBatchError {
 
 static std::atomic_uint32_t g_acm_next_context {1};
 static std::atomic_uint32_t g_acm_next_batch {1};
+static std::atomic_int32_t  g_acm_contexts {0}; // contexts made and not destroyed
 
 static void acm_advance_batch(AcmBatchInfo* info, size_t bytes) {
 	if (info == nullptr || info->buffer == nullptr || info->buffer_size == 0) {
@@ -96,53 +103,142 @@ static bool acm_pointer(const void* p) {
 	return v >= 0x10000 && v < 0x800000000000ull && (v & 3u) == 0;
 }
 
-// Radix-2 complex FFT, in place, with each stage's twiddles in a row of their own (no strided table walk).
+// Radix-2 complex FFT, in place, with precomputed bit-reversal swap pairs, contiguous per-stage
+// twiddles, multiply-free len=2/4 stages, and SSE/AVX2+FMA butterflies (Superkeka #60).
 struct AcmComplexFft {
-	uint32_t              n = 0;
-	std::vector<uint32_t> reverse;
-	std::vector<float>    cosine, sine; // stage len = 2, 4, ... n: len / 2 twiddles each, one after the other
-	explicit AcmComplexFft(uint32_t size): n(size), reverse(size) {
+	uint32_t                                   n = 0;
+	std::vector<std::pair<uint32_t, uint32_t>> swaps;
+	// Contiguous per-stage twiddles at offset `half` for half = 1, 2, 4, ..., n/2 (size n).
+	std::vector<float> stage_cos, stage_sin, stage_neg_sin;
+	explicit AcmComplexFft(uint32_t size): n(size), stage_cos(size, 0.0f), stage_sin(size, 0.0f), stage_neg_sin(size, 0.0f) {
 		uint32_t bits = 0;
 		while ((1u << bits) < n) {
 			bits++;
 		}
+		swaps.reserve(n / 2);
 		for (uint32_t i = 0; i < n; i++) {
 			uint32_t r = 0;
 			for (uint32_t b = 0; b < bits; b++) {
 				r |= ((i >> b) & 1u) << (bits - 1 - b);
 			}
-			reverse[i] = r;
+			if (r > i) {
+				swaps.emplace_back(i, r);
+			}
 		}
 		for (uint32_t len = 2; len <= n; len <<= 1) {
-			for (uint32_t k = 0; k < len / 2; k++) {
-				const double a = -2.0 * 3.14159265358979323846 * k / len;
-				cosine.push_back(static_cast<float>(std::cos(a)));
-				sine.push_back(static_cast<float>(std::sin(a)));
+			const uint32_t half = len / 2;
+			for (uint32_t k = 0; k < half; k++) {
+				const double a          = -2.0 * 3.14159265358979323846 * k / len;
+				const float  c          = static_cast<float>(std::cos(a));
+				const float  s          = static_cast<float>(std::sin(a));
+				stage_cos[half + k]     = c;
+				stage_sin[half + k]     = s;
+				stage_neg_sin[half + k] = -s;
 			}
 		}
 	}
 	void Run(float* __restrict re, float* __restrict im, bool inverse) const {
-		for (uint32_t i = 0; i < n; i++) {
-			const uint32_t j = reverse[i];
-			if (j > i) {
-				std::swap(re[i], re[j]);
-				std::swap(im[i], im[j]);
+		for (const auto& [i, j]: swaps) {
+			std::swap(re[i], re[j]);
+			std::swap(im[i], im[j]);
+		}
+		// Stage len = 2 (half = 1, twiddle = (1, 0)): pure add/sub.
+		for (uint32_t a = 0; a < n; a += 2) {
+			const float ar = re[a], ai = im[a];
+			const float br = re[a + 1], bi = im[a + 1];
+			re[a]     = ar + br;
+			im[a]     = ai + bi;
+			re[a + 1] = ar - br;
+			im[a + 1] = ai - bi;
+		}
+		// Stage len = 4 (half = 2): multiply-free.
+		if (n >= 4) {
+			if (!inverse) {
+				for (uint32_t a = 0; a < n; a += 4) {
+					const float ar0 = re[a], ai0 = im[a], br0 = re[a + 2], bi0 = im[a + 2];
+					re[a]     = ar0 + br0;
+					im[a]     = ai0 + bi0;
+					re[a + 2] = ar0 - br0;
+					im[a + 2] = ai0 - bi0;
+					const float ar1 = re[a + 1], ai1 = im[a + 1], tr1 = im[a + 3], ti1 = -re[a + 3];
+					re[a + 1] = ar1 + tr1;
+					im[a + 1] = ai1 + ti1;
+					re[a + 3] = ar1 - tr1;
+					im[a + 3] = ai1 - ti1;
+				}
+			} else {
+				for (uint32_t a = 0; a < n; a += 4) {
+					const float ar0 = re[a], ai0 = im[a], br0 = re[a + 2], bi0 = im[a + 2];
+					re[a]     = ar0 + br0;
+					im[a]     = ai0 + bi0;
+					re[a + 2] = ar0 - br0;
+					im[a + 2] = ai0 - bi0;
+					const float ar1 = re[a + 1], ai1 = im[a + 1], tr1 = -im[a + 3], ti1 = re[a + 3];
+					re[a + 1] = ar1 + tr1;
+					im[a + 1] = ai1 + ti1;
+					re[a + 3] = ar1 - tr1;
+					im[a + 3] = ai1 - ti1;
+				}
 			}
 		}
-		const float sign   = inverse ? -1.0f : 1.0f;
-		size_t      offset = 0;
-		for (uint32_t len = 2; len <= n; len <<= 1) {
-			const uint32_t            half = len / 2;
-			const float* __restrict tc   = cosine.data() + offset;
-			const float* __restrict ts   = sine.data() + offset;
-			offset += half;
+		const float* const sin_base = inverse ? stage_neg_sin.data() : stage_sin.data();
+		const float* const cos_base = stage_cos.data();
+#if defined(__AVX2__) && defined(__FMA__)
+		// Stage len = 8 (half = 4): 128-bit SSE+FMA.
+		if (n >= 8) {
+			const __m128 vc = _mm_loadu_ps(cos_base + 4);
+			const __m128 vs = _mm_loadu_ps(sin_base + 4);
+			for (uint32_t start = 0; start < n; start += 8) {
+				const __m128 vra = _mm_loadu_ps(re + start);
+				const __m128 via = _mm_loadu_ps(im + start);
+				const __m128 vrb = _mm_loadu_ps(re + start + 4);
+				const __m128 vib = _mm_loadu_ps(im + start + 4);
+				const __m128 vtr = _mm_fmsub_ps(vrb, vc, _mm_mul_ps(vib, vs));
+				const __m128 vti = _mm_fmadd_ps(vrb, vs, _mm_mul_ps(vib, vc));
+				_mm_storeu_ps(re + start, _mm_add_ps(vra, vtr));
+				_mm_storeu_ps(im + start, _mm_add_ps(via, vti));
+				_mm_storeu_ps(re + start + 4, _mm_sub_ps(vra, vtr));
+				_mm_storeu_ps(im + start + 4, _mm_sub_ps(via, vti));
+			}
+		}
+		// Stages len >= 16 (half >= 8): 256-bit AVX2+FMA.
+		for (uint32_t len = 16; len <= n; len <<= 1) {
+			const uint32_t     half = len / 2;
+			const float* const tw_c = cos_base + half;
+			const float* const tw_s = sin_base + half;
+			for (uint32_t start = 0; start < n; start += len) {
+				float* const ra = re + start;
+				float* const ia = im + start;
+				float* const rb = ra + half;
+				float* const ib = ia + half;
+				for (uint32_t k = 0; k < half; k += 8) {
+					const __m256 vc  = _mm256_loadu_ps(tw_c + k);
+					const __m256 vs  = _mm256_loadu_ps(tw_s + k);
+					const __m256 vra = _mm256_loadu_ps(ra + k);
+					const __m256 via = _mm256_loadu_ps(ia + k);
+					const __m256 vrb = _mm256_loadu_ps(rb + k);
+					const __m256 vib = _mm256_loadu_ps(ib + k);
+					const __m256 vtr = _mm256_fmsub_ps(vrb, vc, _mm256_mul_ps(vib, vs));
+					const __m256 vti = _mm256_fmadd_ps(vrb, vs, _mm256_mul_ps(vib, vc));
+					_mm256_storeu_ps(ra + k, _mm256_add_ps(vra, vtr));
+					_mm256_storeu_ps(ia + k, _mm256_add_ps(via, vti));
+					_mm256_storeu_ps(rb + k, _mm256_sub_ps(vra, vtr));
+					_mm256_storeu_ps(ib + k, _mm256_sub_ps(via, vti));
+				}
+			}
+		}
+#else
+		for (uint32_t len = 8; len <= n; len <<= 1) {
+			const uint32_t     half = len / 2;
+			const float* const tw_c = cos_base + half;
+			const float* const tw_s = sin_base + half;
 			for (uint32_t start = 0; start < n; start += len) {
 				float* __restrict ar = re + start;
 				float* __restrict ai = im + start;
 				float* __restrict br = re + start + half;
 				float* __restrict bi = im + start + half;
 				for (uint32_t k = 0; k < half; k++) {
-					const float c = tc[k], s = sign * ts[k];
+					const float c = tw_c[k], s = tw_s[k];
 					const float tr = br[k] * c - bi[k] * s, ti = br[k] * s + bi[k] * c;
 					br[k] = ar[k] - tr;
 					bi[k] = ai[k] - ti;
@@ -151,8 +247,36 @@ struct AcmComplexFft {
 				}
 			}
 		}
+#endif
 	}
 };
+
+// Vectorized complex multiply-accumulate over bins 0..count (count is a power of two >= 128).
+static inline void acm_complex_mac(float* __restrict sr, float* __restrict si, const float* __restrict xr,
+                                   const float* __restrict xi, const float* __restrict hr, const float* __restrict hi,
+                                   uint32_t count) {
+	uint32_t bin = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+	for (; bin + 8 <= count; bin += 8) {
+		__m256       vsr = _mm256_loadu_ps(sr + bin);
+		__m256       vsi = _mm256_loadu_ps(si + bin);
+		const __m256 vxr = _mm256_loadu_ps(xr + bin);
+		const __m256 vxi = _mm256_loadu_ps(xi + bin);
+		const __m256 vhr = _mm256_loadu_ps(hr + bin);
+		const __m256 vhi = _mm256_loadu_ps(hi + bin);
+		vsr              = _mm256_fmadd_ps(vxr, vhr, vsr);
+		vsr              = _mm256_fnmadd_ps(vxi, vhi, vsr);
+		vsi              = _mm256_fmadd_ps(vxr, vhi, vsi);
+		vsi              = _mm256_fmadd_ps(vxi, vhr, vsi);
+		_mm256_storeu_ps(sr + bin, vsr);
+		_mm256_storeu_ps(si + bin, vsi);
+	}
+#endif
+	for (; bin <= count; bin++) {
+		sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
+		si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
+	}
+}
 // The transform of a real signal of n samples (twice a block: 256 to 2048) through a complex one of n / 2: half the work
 // of transforming it as complex. Forward gives bins 0..n/2; Inverse takes them (the rest mirror them) and gives the n
 // samples, unnormalized like the complex inverse of n.
@@ -162,6 +286,7 @@ struct AcmFftPlan {
 	std::vector<float>    wr, wi;
 	mutable std::vector<float> zr, zi;
 	explicit AcmFftPlan(uint32_t size): n(size), half(size / 2), fft(size / 2), wr(size / 2 + 1), wi(size / 2 + 1), zr(size / 2), zi(size / 2) {
+		EXIT_IF(half == 0 || (half & (half - 1)) != 0); // Forward's masks need a power of two
 		for (uint32_t k = 0; k <= half; k++) {
 			const double a = -2.0 * 3.14159265358979323846 * k / n;
 			wr[k]          = static_cast<float>(std::cos(a));
@@ -174,12 +299,22 @@ struct AcmFftPlan {
 			zi[m] = x[2 * m + 1];
 		}
 		fft.Run(zr.data(), zi.data(), false);
+		// The split step. half is a power of two (acm_plan takes n = 256..8192 only), so k % half and (half - k) % half
+		// are masks: the same indices and the same float expressions in the same order as before, so the same bits
+		// (-ffp-contract=off), at about 1.4x the speed of the modulo form (it divided twice per bin).
+		const uint32_t mask = half - 1;
+		const float* __restrict zr_p = zr.data();
+		const float* __restrict zi_p = zi.data();
+		const float* __restrict wr_p = wr.data();
+		const float* __restrict wi_p = wi.data();
+		float* __restrict       re_p = re;
+		float* __restrict       im_p = im;
 		for (uint32_t k = 0; k <= half; k++) {
-			const uint32_t a = k % half, b = (half - k) % half;
-			const float    er = 0.5f * (zr[a] + zr[b]), ei = 0.5f * (zi[a] - zi[b]);
-			const float    odd_r = 0.5f * (zi[a] + zi[b]), odd_i = -0.5f * (zr[a] - zr[b]);
-			re[k] = er + wr[k] * odd_r - wi[k] * odd_i;
-			im[k] = ei + wr[k] * odd_i + wi[k] * odd_r;
+			const uint32_t a = k & mask, b = (half - k) & mask;
+			const float    er = 0.5f * (zr_p[a] + zr_p[b]), ei = 0.5f * (zi_p[a] - zi_p[b]);
+			const float    odd_r = 0.5f * (zi_p[a] + zi_p[b]), odd_i = -0.5f * (zr_p[a] - zr_p[b]);
+			re_p[k] = er + wr_p[k] * odd_r - wi_p[k] * odd_i;
+			im_p[k] = ei + wr_p[k] * odd_i + wi_p[k] * odd_r;
 		}
 	}
 	void Inverse(const float* re, const float* im, float* x) const {
@@ -210,14 +345,53 @@ static const AcmFftPlan* acm_plan(uint32_t n) { // (under g_acm_conv_mutex)
 	return &it->second;
 }
 
+// The large arrays of the tables below (acm_cache_sweep drops their entries) are pages of their own: freed through the
+// C library, the 0.1-0.4 MiB blocks of a dropped entry stayed in the arenas of the threads that made them (a title an
+// hour in: 890 MiB of arenas for 210 MiB in use). An array of 64 KiB or more is mapped, and unmapped when it goes.
+template <class T>
+struct AcmPages {
+	using value_type = T;
+	static constexpr size_t kMapped = 64u * 1024u;
+	AcmPages() noexcept = default;
+	template <class U>
+	AcmPages(const AcmPages<U>& /*other*/) noexcept {} // NOLINT(google-explicit-constructor)
+	T* allocate(size_t n) {
+		const size_t bytes = n * sizeof(T);
+		if (bytes < kMapped) {
+			return static_cast<T*>(::operator new(bytes));
+		}
+		void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		EXIT_IF(p == MAP_FAILED);
+		return static_cast<T*>(p);
+	}
+	void deallocate(T* p, size_t n) noexcept {
+		const size_t bytes = n * sizeof(T);
+		if (bytes < kMapped) {
+			::operator delete(p);
+		} else {
+			munmap(p, bytes);
+		}
+	}
+	template <class U>
+	bool operator==(const AcmPages<U>& /*other*/) const noexcept {
+		return true;
+	}
+	template <class U>
+	bool operator!=(const AcmPages<U>& /*other*/) const noexcept {
+		return false;
+	}
+};
+template <class T>
+using AcmArray = std::vector<T, AcmPages<T>>;
+
 // The spectra of a ring of blocks (a history, or a filter's blocks): bins 0..blockSize of the 2 x blockSize transform.
 struct AcmSpectra {
 	uint32_t              block_size = 0, block_count = 0;
-	std::vector<float>    re, im;
+	AcmArray<float>       re, im;
 	std::vector<uint64_t> tag;       // filters: what the block held when its spectrum was made
 	std::vector<uint8_t>  state;     // 0 not made, 1 made, 2 made and all zero
 	uint32_t              check = 0; // filters: which eighth of the blocks this job re-reads (acm_conv_run)
-	uint64_t              last_used = 0;
+	int64_t               used_ms = 0; // the last job that named it (acm_cache_sweep)
 	void Shape(uint32_t size, uint32_t count) {
 		if (size == block_size && count == block_count) {
 			return;
@@ -232,29 +406,9 @@ struct AcmSpectra {
 };
 static std::mutex                                g_acm_conv_mutex;
 static std::unordered_map<uintptr_t, AcmSpectra> g_acm_histories, g_acm_filters;
-static uint64_t g_acm_use_seq = 0, g_acm_cache_evictions = 0;
 static uint64_t g_acm_conv_jobs = 0, g_acm_conv_ns = 0, g_acm_conv_max_ns = 0, g_acm_conv_blocks = 0, g_acm_conv_loud = 0;
 static int64_t  g_acm_conv_report_ms = 0;
-
-// Cap cached FFT spectra / decoded title filters so streamed reverb IRs over multi-hour runs cannot leak host RAM
-// (selective port of Superkeka d61859794 LRU cache cap).
-template <class Map>
-static void acm_evict_old_entries(Map& cache, size_t max_entries = 256) {
-	if (cache.size() <= max_entries) {
-		return;
-	}
-	std::vector<std::pair<uint64_t, uintptr_t>> entries;
-	entries.reserve(cache.size());
-	for (const auto& [addr, val]: cache) {
-		entries.emplace_back(val.last_used, addr);
-	}
-	const size_t evict_count = entries.size() / 2;
-	std::nth_element(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(evict_count), entries.end());
-	for (size_t i = 0; i < evict_count; ++i) {
-		cache.erase(entries[i].second);
-	}
-	g_acm_cache_evictions += evict_count;
-}
+static int64_t  g_acm_job_ms = 0; // when the job that runs now started: the stamp of every table entry it names
 
 // A filter block's fingerprint: 24 of its words, spread over the block. Enough to see a block the title filled later.
 static uint64_t acm_block_tag(const float* block, uint32_t block_size) {
@@ -318,21 +472,24 @@ struct AcmTailInput {
 	uint64_t             seed = 0;     // which seeding (outputs made before it are stale)
 	uint64_t             jobs = 0;     // blocks fed since the seeding
 	uint64_t             segments = 0; // full segments since the seeding
-	std::vector<float>   seg, prev;    // the segment being filled, the last full one
-	std::vector<float>   re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
+	AcmArray<float>      seg, prev;    // the segment being filled, the last full one
+	AcmArray<float>      re, im;       // [S(q-1) | S(q)] of the last `depth` full segments, P + 1 bins each
 	std::vector<uint8_t> loud;
+	int64_t              used_ms = 0;
 };
 struct AcmTailFilter {
-	uint32_t             b = 0, blocks = 0, chunks = 0; // blocks: the filter's, capped at the ring's
-	uint64_t             epoch = 1;                     // grows when a partition is made again
-	std::vector<float>   re, im;
-	std::vector<uint8_t> state; // per partition: 0 to make, 1 made, 2 made and all zero
-	std::vector<uint64_t> tag;  // per block: what it held when its partition was made (blocks 0..F-1 unused)
+	uint32_t              b = 0, blocks = 0, chunks = 0; // blocks: the filter's, capped at the ring's
+	uint64_t              epoch = 1;                     // grows when a partition is made again
+	AcmArray<float>       re, im;
+	std::vector<uint8_t>  state; // per partition: 0 to make, 1 made, 2 made and all zero
+	std::vector<uint64_t> tag;   // per block: what it held when its partition was made (blocks 0..F-1 unused)
+	int64_t               used_ms = 0;
 };
 struct AcmTailOut {
-	uint64_t           group = ~0ull, seed = 0, epoch = 0;
-	bool               loud = false;
-	std::vector<float> y; // the group's P samples, normalized, before the gain
+	uint64_t        group = ~0ull, seed = 0, epoch = 0;
+	bool            loud = false;
+	AcmArray<float> y; // the group's P samples, normalized, before the gain
+	int64_t         used_ms = 0;
 };
 static uint64_t                                                           g_acm_tail_seeds = 0;
 static std::unordered_map<uintptr_t, AcmTailInput>                        g_acm_tail_inputs;
@@ -372,6 +529,7 @@ static void acm_tail_push(AcmTailInput& t, const float* x, const AcmFftPlan& big
 static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_blocks, uint32_t current, uint32_t available,
                                     const std::function<const float*(uint32_t)>& age, const AcmFftPlan& big, std::vector<float>* work) {
 	AcmTailInput& t        = g_acm_tail_inputs[ring];
+	t.used_ms              = g_acm_job_ms;
 	const bool    in_step  = t.seeded && t.b == b && t.ring_blocks == ring_blocks &&
 	                         current == (t.last_current + ring_blocks - 1) % ring_blocks &&
 	                         available == std::min(t.last_available + 1, ring_blocks);
@@ -401,6 +559,7 @@ static AcmTailInput& acm_tail_input(uintptr_t ring, uint32_t b, uint32_t ring_bl
 // The tail partitions of a filter (its blocks kAcmTailFactor..blocks-1), made again where `dirty` says a block changed.
 static AcmTailFilter& acm_tail_filter(uintptr_t taps, uint32_t b, uint32_t blocks) {
 	AcmTailFilter& f = g_acm_tail_filters[{taps, blocks}];
+	f.used_ms        = g_acm_job_ms;
 	if (f.b != b || f.blocks != blocks) {
 		const uint32_t p = kAcmTailFactor * b;
 		f.b              = b;
@@ -449,6 +608,7 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
                                          const AcmFftPlan& big, std::vector<float>* work, std::vector<float>* sum_re,
                                          std::vector<float>* sum_im, uint64_t* products) {
 	AcmTailOut&    o     = g_acm_tail_outs[{ring, taps}];
+	o.used_ms            = g_acm_job_ms;
 	const uint64_t group = (t.jobs - 1) / kAcmTailFactor;
 	if (o.group == group && o.seed == t.seed && o.epoch == f.epoch) {
 		return o;
@@ -475,10 +635,7 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 		const float* __restrict hi = f.im.data() + static_cast<size_t>(m) * (p + 1);
 		float* __restrict       sr = sum_re->data();
 		float* __restrict       si = sum_im->data();
-		for (uint32_t bin = 0; bin <= p; bin++) {
-			sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
-			si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
-		}
+		acm_complex_mac(sr, si, xr, xi, hr, hi, p);
 		loud = true;
 		(*products)++;
 	}
@@ -501,11 +658,9 @@ static const AcmTailOut& acm_tail_output(uintptr_t ring, uintptr_t taps, const A
 struct AcmFftSlot {
 	uint32_t block_size = 0;
 	uint64_t tag        = 0;
-	uint64_t last_used  = 0;
 };
 static std::mutex                                g_acm_fft_slots_mutex;
 static std::unordered_map<uintptr_t, AcmFftSlot> g_acm_fft_slots;
-static uint64_t                                  g_acm_fft_slot_seq = 0;
 static bool acm_fft_made(const void* slot, uint32_t block_size) {
 	std::lock_guard lock(g_acm_fft_slots_mutex);
 	const auto      it = g_acm_fft_slots.find(reinterpret_cast<uintptr_t>(slot));
@@ -513,7 +668,6 @@ static bool acm_fft_made(const void* slot, uint32_t block_size) {
 		return false;
 	}
 	if (it->second.block_size == block_size && acm_block_tag(static_cast<const float*>(slot), block_size) == it->second.tag) {
-		it->second.last_used = ++g_acm_fft_slot_seq;
 		return true;
 	}
 	g_acm_fft_slots.erase(it);
@@ -538,9 +692,9 @@ static float acm_half(uint16_t h) {
 // a block the title changes is seen as acm_block_tag sees it for the others: at once when new, within 8 jobs otherwise.
 struct AcmTitleFilter {
 	uint32_t              b = 0, blocks = 0, check = 0;
-	uint64_t              last_used = 0;
-	std::vector<float>    samples;
+	AcmArray<float>       samples;
 	std::vector<uint64_t> tag;
+	int64_t               used_ms = 0;
 };
 static std::unordered_map<uintptr_t, AcmTitleFilter> g_acm_title_filters; // (under g_acm_conv_mutex)
 
@@ -548,7 +702,7 @@ static const unsigned char* acm_title_filter(const unsigned char* base, const ui
                                              const AcmFftPlan& plan) {
 	static std::vector<float> re, im, time;
 	AcmTitleFilter&           f = g_acm_title_filters[reinterpret_cast<uintptr_t>(base)];
-	f.last_used                 = ++g_acm_use_seq;
+	f.used_ms                   = g_acm_job_ms;
 	if (f.b != b || f.blocks != blocks) {
 		f.b      = b;
 		f.blocks = blocks;
@@ -614,6 +768,9 @@ static const unsigned char* acm_title_filter(const unsigned char* base, const ui
 	return reinterpret_cast<const unsigned char*>(f.samples.data());
 }
 
+// FFT slot identities are required to distinguish samples from title spectra. Unlike
+// reconstructed spectra caches, live identities cannot be evicted without corrupting audio.
+// Follow MastaG 91774c7c: retain each identity until the address is overwritten.
 // sceAcm_FFT, real and forward: each input block's samples are kept in its output slot (see above).
 static void acm_fft_execute(int size, int count, int input_format, const void* const input[], int output_format, void* const output[],
                             uint32_t flags) {
@@ -627,12 +784,12 @@ static void acm_fft_execute(int size, int count, int input_format, const void* c
 	for (int i = 0; i < count; i++) {
 		if (acm_pointer(input[i]) && acm_pointer(output[i])) {
 			std::memmove(output[i], input[i], static_cast<size_t>(block_size) * sizeof(float));
+			// Each batch may contain multiple independent filters. Every output can
+			// subsequently be the first block of a different convolution.
 			g_acm_fft_slots[reinterpret_cast<uintptr_t>(output[i])] = {
-			    block_size, acm_block_tag(static_cast<const float*>(output[i]), block_size), ++g_acm_fft_slot_seq};
+				block_size, acm_block_tag(static_cast<const float*>(output[i]), block_size)};
 		}
 	}
-	// acm-fft-slots-cap: live filter blocks must never be dropped (a dropped one is read as a spectrum: loud noise)
-	acm_evict_old_entries(g_acm_fft_slots, 65536);
 }
 
 // A recorded job. The console's DSP runs it once its batch is started, so a title may fill the input or clear the
@@ -692,6 +849,105 @@ static AcmWorkState& acm_work() {
 	return *state;
 }
 
+// The tables above are keyed by the title's buffers, and the library has no call that says a buffer is gone.
+// Dropped: an entry no job named for KYTY_ACM_CACHE_IDLE_S seconds (30) and, while the tables hold more than
+// KYTY_ACM_CACHE_MIB (256), the ones idle the longest, down to 2 s. A title filter's samples are the key of its
+// spectra and of its tail: those go with it. Once a second, after a job (under g_acm_conv_mutex).
+template <class T, class A>
+static uint64_t acm_bytes(const std::vector<T, A>& v) {
+	return static_cast<uint64_t>(v.capacity()) * sizeof(T);
+}
+static uint64_t acm_entry_bytes(const AcmSpectra& e) {
+	return acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.tag) + acm_bytes(e.state);
+}
+static uint64_t acm_entry_bytes(const AcmTailInput& e) {
+	return acm_bytes(e.seg) + acm_bytes(e.prev) + acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.loud);
+}
+static uint64_t acm_entry_bytes(const AcmTailFilter& e) {
+	return acm_bytes(e.re) + acm_bytes(e.im) + acm_bytes(e.state) + acm_bytes(e.tag);
+}
+static uint64_t acm_entry_bytes(const AcmTailOut& e) {
+	return acm_bytes(e.y);
+}
+static uint64_t acm_entry_bytes(const AcmTitleFilter& e) {
+	return acm_bytes(e.samples) + acm_bytes(e.tag);
+}
+static uint64_t g_acm_cache_bytes = 0, g_acm_cache_entries = 0, g_acm_cache_dropped = 0, g_acm_cache_reported = 0;
+static int64_t  g_acm_cache_sweep_ms = 0, g_acm_cache_report_ms = 0;
+
+static int64_t acm_cache_setting(const char* name, int64_t value, int64_t least) {
+	if (const char* v = std::getenv(name); v != nullptr && v[0] != '\0') {
+		value = std::strtoll(v, nullptr, 10);
+	}
+	return std::max(value, least);
+}
+
+static void acm_cache_sweep(int64_t now_ms) {
+	if (now_ms - g_acm_cache_sweep_ms < 1000) {
+		return;
+	}
+	g_acm_cache_sweep_ms = now_ms;
+	constexpr int64_t     least_ms = 2000;
+	static const int64_t  limit_ms = acm_cache_setting("KYTY_ACM_CACHE_IDLE_S", 180, 2) * 1000;
+	static const uint64_t cap      = static_cast<uint64_t>(acm_cache_setting("KYTY_ACM_CACHE_MIB", 256, 1)) << 20u;
+	for (int64_t idle_ms = limit_ms;; idle_ms /= 2) {
+		uint64_t                      bytes = 0, entries = 0;
+		std::unordered_set<uintptr_t> gone; // the samples of the title filters this pass dropped
+		for (auto it = g_acm_title_filters.begin(); it != g_acm_title_filters.end();) {
+			if (now_ms - it->second.used_ms > idle_ms) {
+				gone.insert(reinterpret_cast<uintptr_t>(it->second.samples.data()));
+				it = g_acm_title_filters.erase(it);
+				g_acm_cache_dropped++;
+			} else {
+				bytes += acm_entry_bytes(it->second);
+				entries++;
+				++it;
+			}
+		}
+		const auto pass = [&](auto& table, const auto& orphan) {
+			for (auto it = table.begin(); it != table.end();) {
+				if (now_ms - it->second.used_ms > idle_ms || orphan(it->first)) {
+					it = table.erase(it);
+					g_acm_cache_dropped++;
+				} else {
+					bytes += acm_entry_bytes(it->second);
+					entries++;
+					++it;
+				}
+			}
+		};
+		pass(g_acm_histories, [](uintptr_t) { return false; });
+		pass(g_acm_filters, [&](uintptr_t taps) { return gone.count(taps) != 0; });
+		pass(g_acm_tail_inputs, [](uintptr_t) { return false; });
+		pass(g_acm_tail_filters, [&](const std::pair<uintptr_t, uint32_t>& key) { return gone.count(key.first) != 0; });
+		pass(g_acm_tail_outs, [&](const std::pair<uintptr_t, uintptr_t>& key) { return gone.count(key.second) != 0; });
+		g_acm_cache_bytes   = bytes;
+		g_acm_cache_entries = entries;
+		if (bytes <= cap || idle_ms / 2 < least_ms) {
+			break;
+		}
+	}
+	if (g_acm_cache_dropped != g_acm_cache_reported && now_ms - g_acm_cache_report_ms >= 60000) {
+		std::fprintf(stderr, "[acm] cache: %llu entries, %.1f MiB, %llu dropped so far\n", static_cast<unsigned long long>(g_acm_cache_entries),
+		             static_cast<double>(g_acm_cache_bytes) / 1048576.0, static_cast<unsigned long long>(g_acm_cache_dropped));
+		g_acm_cache_reported  = g_acm_cache_dropped;
+		g_acm_cache_report_ms = now_ms;
+	}
+}
+
+static void acm_cache_clear() {
+	std::lock_guard lock(g_acm_conv_mutex);
+	g_acm_cache_dropped += g_acm_histories.size() + g_acm_filters.size() + g_acm_tail_inputs.size() + g_acm_tail_filters.size() +
+	                       g_acm_tail_outs.size() + g_acm_title_filters.size();
+	g_acm_histories.clear();
+	g_acm_filters.clear();
+	g_acm_tail_inputs.clear();
+	g_acm_tail_filters.clear();
+	g_acm_tail_outs.clear();
+	g_acm_title_filters.clear();
+	g_acm_cache_bytes = g_acm_cache_entries = 0;
+}
+
 
 static void acm_conv_run(const AcmConvJob& job) {
 	const uint32_t count = job.count;
@@ -708,6 +964,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 	const size_t slot_bytes  = static_cast<size_t>(b) * (job.format == 0 ? 8 : 4);
 
 	std::lock_guard    lock(g_acm_conv_mutex);
+	g_acm_job_ms = std::chrono::duration_cast<std::chrono::milliseconds>(started.time_since_epoch()).count();
 	const AcmFftPlan*  plan = acm_plan(2 * b);
 	if (plan == nullptr) {
 		return;
@@ -755,7 +1012,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 			return tail_in;
 		};
 		AcmSpectra& past = g_acm_histories[reinterpret_cast<uintptr_t>(ring)];
-		past.last_used   = ++g_acm_use_seq;
+		past.used_ms     = g_acm_job_ms;
 		past.Shape(b, blocks);
 		// The newest block's spectrum, over [the block before it | it]. Older ones were made when they were the newest;
 		// one this table never saw (the table is younger than the ring) is made from the ring now.
@@ -785,7 +1042,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 					filter_slot = static_cast<size_t>(b) * sizeof(float);
 				}
 				AcmSpectra&  response    = g_acm_filters[reinterpret_cast<uintptr_t>(tap_base)];
-				response.last_used       = ++g_acm_use_seq;
+				response.used_ms         = g_acm_job_ms;
 				response.Shape(b, filter.block_count);
 				sum_re.assign(b + 1, 0.0f);
 				sum_im.assign(b + 1, 0.0f);
@@ -841,10 +1098,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 					const float* __restrict hi = response.im.data() + static_cast<size_t>(k) * (b + 1);
 					float* __restrict       sr = sum_re.data();
 					float* __restrict       si = sum_im.data();
-					for (uint32_t bin = 0; bin <= b; bin++) {
-						sr[bin] = std::fma(xr[bin], hr[bin], std::fma(-xi[bin], hi[bin], sr[bin]));
-						si[bin] = std::fma(xr[bin], hi[bin], std::fma(xi[bin], hr[bin], si[bin]));
-					}
+					acm_complex_mac(sr, si, xr, xi, hr, hi, b);
 					loud = true;
 					used_blocks++;
 				}
@@ -874,10 +1128,6 @@ static void acm_conv_run(const AcmConvJob& job) {
 		}
 	}
 
-	acm_evict_old_entries(g_acm_histories);
-	acm_evict_old_entries(g_acm_filters);
-	acm_evict_old_entries(g_acm_title_filters);
-
 	// KYTY_ACM_STATS=1: the jobs, their cost and how many carried sound, every 10 s.
 	static const bool stats = [] {
 		const char* v = std::getenv("KYTY_ACM_STATS");
@@ -894,6 +1144,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 	if (g_acm_conv_report_ms == 0) {
 		g_acm_conv_report_ms = now_ms;
 	}
+	acm_cache_sweep(g_acm_job_ms); // (no entry of this job is named after this line)
 	if (stats && now_ms - g_acm_conv_report_ms >= 10000) {
 		uint64_t waits = 0, wait_ns = 0, wait_max_ns = 0, gap_ns = 0;
 		{
@@ -903,7 +1154,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 		}
 		std::fprintf(stderr,
 		             "[acm] conv in %.1f s: %llu jobs (%llu with sound), %.1f us each (max %.1f), %.1f blocks a job, %.1f%% of a core%s; "
-		             "%llu waits: start to wait %.1f us, blocked %.1f us (max %.1f); caches h=%zu f=%zu tf=%zu evict=%llu\n",
+		             "%llu waits: start to wait %.1f us, blocked %.1f us (max %.1f); cache %llu entries, %.1f MiB, %llu dropped\n",
 		             static_cast<double>(now_ms - g_acm_conv_report_ms) / 1000.0, static_cast<unsigned long long>(g_acm_conv_jobs),
 		             static_cast<unsigned long long>(g_acm_conv_loud), static_cast<double>(g_acm_conv_ns) / 1000.0 / g_acm_conv_jobs,
 		             static_cast<double>(g_acm_conv_max_ns) / 1000.0, static_cast<double>(g_acm_conv_blocks) / g_acm_conv_jobs,
@@ -911,8 +1162,8 @@ static void acm_conv_run(const AcmConvJob& job) {
 		             acm_async() ? " (on the ACM thread)" : "", static_cast<unsigned long long>(waits),
 		             waits != 0 ? static_cast<double>(gap_ns) / 1000.0 / static_cast<double>(waits) : 0.0,
 		             waits != 0 ? static_cast<double>(wait_ns) / 1000.0 / static_cast<double>(waits) : 0.0,
-		             static_cast<double>(wait_max_ns) / 1000.0, g_acm_histories.size(), g_acm_filters.size(),
-		             g_acm_title_filters.size(), static_cast<unsigned long long>(g_acm_cache_evictions));
+		             static_cast<double>(wait_max_ns) / 1000.0, static_cast<unsigned long long>(g_acm_cache_entries),
+		             static_cast<double>(g_acm_cache_bytes) / 1048576.0, static_cast<unsigned long long>(g_acm_cache_dropped));
 		g_acm_conv_jobs = g_acm_conv_ns = g_acm_conv_max_ns = g_acm_conv_blocks = g_acm_conv_loud = 0;
 		g_acm_conv_report_ms = now_ms;
 	}
@@ -1048,6 +1299,9 @@ static AcmBatchId acm_batch_start() {
 		std::lock_guard lock(acm_work().mutex);
 		id      = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
 		work.id = id;
+		if (acm_work().started.size() > 4096) {
+			acm_work().started.clear();
+		}
 		acm_work().started[id] = work.started;
 		acm_work().work.push_back(std::move(work));
 	}
@@ -1085,6 +1339,7 @@ int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
 	EXIT_NOT_IMPLEMENTED(context == nullptr);
 
 	*context = g_acm_next_context.fetch_add(1, std::memory_order_relaxed);
+	g_acm_contexts.fetch_add(1, std::memory_order_relaxed);
 
 	LOGF("\t context = %" PRIu32 "\n", *context);
 
@@ -1094,6 +1349,10 @@ int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
 int KYTY_SYSV_ABI AcmContextDestroy(AcmContextId context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
+	if (g_acm_contexts.fetch_sub(1, std::memory_order_relaxed) <= 1) {
+		g_acm_contexts.store(0, std::memory_order_relaxed);
+		acm_cache_clear();
+	}
 	return OK;
 }
 

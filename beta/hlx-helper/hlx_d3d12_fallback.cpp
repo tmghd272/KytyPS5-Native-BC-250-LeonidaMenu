@@ -20,11 +20,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
+#include <sched.h>
+#include <sys/socket.h>
 #include <vector>
 
+#ifndef HLX_FSR_ONLY
 #include "hlx_dlss_ngx.h"
+#endif
 #include "hlx_wire.h"
+#include "hlx_ffx.h"
 
 using CreateFn   = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, ffxCreateContextDescHeader*, const ffxAllocationCallbacks*);
 using DispatchFn = ffxReturnCode_t(__attribute__((ms_abi)) *)(ffxContext*, const ffxDispatchDescHeader*);
@@ -187,6 +194,154 @@ struct WineVkInterop {
 	}
 };
 
+// vkd3d-proton's interop interface (include/vkd3d_device_vkd3d_ext.idl): the Vulkan objects behind a D3D12 device and
+// queue, and a lock that flushes the queue's pending submissions to Vulkan and holds vkd3d's own submissions back.
+struct ID3D12DXVKInteropDevice : public IUnknown {
+	virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID iid, void** object)                                           = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT* count, const char** extensions)                        = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT* count, const char** extensions)                          = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetDeviceFeatures(const VkPhysicalDeviceFeatures2** features)                      = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetVulkanHandles(VkInstance* instance, VkPhysicalDevice* physical, VkDevice* device) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetVulkanQueueInfo(ID3D12CommandQueue* queue, VkQueue* vk_queue, UINT32* family)    = 0;
+	virtual void STDMETHODCALLTYPE    GetVulkanImageLayout(ID3D12Resource* resource, D3D12_RESOURCE_STATES state, VkImageLayout* layout) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo(ID3D12Resource* resource, UINT64* handle, UINT64* offset)    = 0;
+	virtual HRESULT STDMETHODCALLTYPE LockCommandQueue(ID3D12CommandQueue* queue)                                        = 0;
+	virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* queue)                                      = 0;
+};
+static const GUID kIidDxvkInteropDevice = {0x39da4e09, 0xbd1c, 0x4198, {0x9f, 0xae, 0x86, 0xbb, 0xe3, 0xbe, 0x41, 0xfd}};
+
+// The Vulkan helper's GPU-side hand-off, for the D3D12 route (HelixSR DLSS E's D3D12 kernels run ~0.9 ms faster on
+// BC-250 than its Vulkan ones):
+// - early start: with vkd3d's queue locked, a tiny native job that waits for the title's fence (sync_file imported
+//   into a host semaphore) goes onto the same Vulkan queue; the DLL's command list, submitted next by vkd3d, runs
+//   after it (one amdgpu context, in order). Falls back to waiting for the fence on the CPU.
+// - early release: Flush() returns once vkd3d has handed the DLL's work to Vulkan, so the Submitted note is safe.
+struct D3d12NativeSync {
+	using HostProc       = void*(__attribute__((sysv_abi))*)(VkDevice, const char*);
+	using HostGetQueue   = void(__attribute__((sysv_abi))*)(VkDevice, uint32_t, uint32_t, VkQueue*);
+	using HostCreateSem  = VkResult(__attribute__((sysv_abi))*)(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
+	using HostImportSem  = VkResult(__attribute__((sysv_abi))*)(VkDevice, const VkImportSemaphoreFdInfoKHR*);
+	using HostCreatePool = VkResult(__attribute__((sysv_abi))*)(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool*);
+	using HostAllocCb    = VkResult(__attribute__((sysv_abi))*)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*);
+	using HostBeginCb    = VkResult(__attribute__((sysv_abi))*)(VkCommandBuffer, const VkCommandBufferBeginInfo*);
+	using HostEndCb      = VkResult(__attribute__((sysv_abi))*)(VkCommandBuffer);
+	using HostBarrier    = void(__attribute__((sysv_abi))*)(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                                                       uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t,
+                                                       const VkImageMemoryBarrier*);
+	using HostSubmit     = VkResult(__attribute__((sysv_abi))*)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+
+	ID3D12DXVKInteropDevice* interop = nullptr;
+	ID3D12CommandQueue*      queue   = nullptr;
+	VkDevice                 device  = VK_NULL_HANDLE; // host handles
+	VkQueue                  vk_queue = VK_NULL_HANDLE;
+	VkSemaphore              sem     = VK_NULL_HANDLE;
+	VkCommandBuffer          cb      = VK_NULL_HANDLE;
+	HostImportSem            import_sem = nullptr;
+	HostSubmit               submit     = nullptr;
+	bool                     can_flush = false, can_start = false;
+
+	static uint64_t HostOf(const void* wrapped) { // winevulkan keeps the host handle first (Proton 11, as in hlx_server.cpp)
+		return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint64_t*>(wrapped)[1]);
+	}
+	void Init(ID3D12Device* dev, ID3D12CommandQueue* q) {
+		queue = q;
+		if (FAILED(dev->QueryInterface(kIidDxvkInteropDevice, reinterpret_cast<void**>(&interop))) || interop == nullptr) {
+			printf("HLX_SERVER d3d12 hand-off: no vkd3d-proton interop\n");
+			return;
+		}
+		can_flush = true;
+		VkInstance       inst {};
+		VkPhysicalDevice phys {};
+		VkDevice         pe_dev {};
+		VkQueue          pe_queue {};
+		UINT32           family = 0;
+		if (FAILED(interop->GetVulkanHandles(&inst, &phys, &pe_dev)) || FAILED(interop->GetVulkanQueueInfo(q, &pe_queue, &family)) ||
+		    pe_dev == VK_NULL_HANDLE || pe_queue == VK_NULL_HANDLE) {
+			printf("HLX_SERVER d3d12 hand-off: no Vulkan handles\n");
+			return;
+		}
+		void* host = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+		auto  gdpa = host ? reinterpret_cast<HostProc>(dlsym(host, "vkGetDeviceProcAddr")) : nullptr;
+		if (!gdpa) return;
+		device   = reinterpret_cast<VkDevice>(HostOf(pe_dev));
+		vk_queue = reinterpret_cast<VkQueue>(HostOf(pe_queue));
+		auto get_queue = reinterpret_cast<HostGetQueue>(gdpa(device, "vkGetDeviceQueue"));
+		bool queue_ok  = false;
+		for (uint32_t i = 0; get_queue && i < 8 && !queue_ok; i++) {
+			VkQueue check = VK_NULL_HANDLE;
+			get_queue(device, family, i, &check); // (an index past the family's count leaves it null on RADV)
+			queue_ok = check == vk_queue;
+		}
+		auto new_sem  = reinterpret_cast<HostCreateSem>(gdpa(device, "vkCreateSemaphore"));
+		import_sem    = reinterpret_cast<HostImportSem>(gdpa(device, "vkImportSemaphoreFdKHR"));
+		auto new_pool = reinterpret_cast<HostCreatePool>(gdpa(device, "vkCreateCommandPool"));
+		auto alloc_cb = reinterpret_cast<HostAllocCb>(gdpa(device, "vkAllocateCommandBuffers"));
+		auto begin_cb = reinterpret_cast<HostBeginCb>(gdpa(device, "vkBeginCommandBuffer"));
+		auto end_cb   = reinterpret_cast<HostEndCb>(gdpa(device, "vkEndCommandBuffer"));
+		auto barrier  = reinterpret_cast<HostBarrier>(gdpa(device, "vkCmdPipelineBarrier"));
+		submit        = reinterpret_cast<HostSubmit>(gdpa(device, "vkQueueSubmit"));
+		if (!queue_ok || !new_sem || !import_sem || !new_pool || !alloc_cb || !begin_cb || !end_cb || !barrier || !submit) {
+			printf("HLX_SERVER d3d12 hand-off: early start unavailable (queue %d, semaphore fd import %d)\n", queue_ok ? 1 : 0,
+			       import_sem ? 1 : 0);
+			return;
+		}
+		VkSemaphoreCreateInfo sci {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+		VkCommandPoolCreateInfo pci {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+		pci.queueFamilyIndex = family;
+		VkCommandPool pool   = VK_NULL_HANDLE;
+		if (new_sem(device, &sci, nullptr, &sem) != VK_SUCCESS || new_pool(device, &pci, nullptr, &pool) != VK_SUCCESS) return;
+		VkCommandBufferAllocateInfo ai {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+		ai.commandPool        = pool;
+		ai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		ai.commandBufferCount = 1;
+		if (alloc_cb(device, &ai, &cb) != VK_SUCCESS) return;
+		// A real job (not an empty submit, which RADV may turn into syncobj transfers with nothing on the ring), so the
+		// next job on this queue cannot overtake the wait.
+		VkCommandBufferBeginInfo bi {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+		VkMemoryBarrier mb {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		if (begin_cb(cb, &bi) != VK_SUCCESS) return;
+		barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+		if (end_cb(cb) != VK_SUCCESS) return;
+		can_start = true;
+	}
+	// The DLL's work is in Vulkan's hands (and so in the kernel) once vkd3d's queue lock is taken.
+	void Flush() {
+		if (!can_flush) return;
+		interop->LockCommandQueue(queue);
+		interop->UnlockCommandQueue(queue);
+	}
+	// Takes the fd. True: the next submission on the queue waits for it on the GPU.
+	bool GpuWait(int fd) {
+		if (!can_start || fd < 0) return false;
+		bool ok = false;
+		interop->LockCommandQueue(queue);
+		VkImportSemaphoreFdInfoKHR imp {VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+		imp.semaphore  = sem;
+		imp.flags      = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+		imp.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+		imp.fd         = fd;
+		if (import_sem(device, &imp) == VK_SUCCESS) {
+			VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			VkSubmitInfo         si {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+			si.waitSemaphoreCount = 1;
+			si.pWaitSemaphores    = &sem;
+			si.pWaitDstStageMask  = &stage;
+			si.commandBufferCount = 1;
+			si.pCommandBuffers    = &cb;
+			ok                    = submit(vk_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
+			if (!ok) can_start = false;
+		} else {
+			close(fd);
+			can_start = false;
+		}
+		interop->UnlockCommandQueue(queue);
+		return ok;
+	}
+};
+
 int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const char* dlss_path,
                      HMODULE preloaded_dlss, const char* dlss_appdata) {
 	HMODULE dxgi_lib  = LoadLibraryA("dxgi.dll");
@@ -195,8 +350,8 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		printf("HLX_SERVER FAIL LoadLibrary dxgi/d3d12 err=%lu\n", GetLastError());
 		return 6;
 	}
-	using CreateDxgiFn  = HRESULT(HLX_MSABI*)(REFIID, void**);
-	using CreateD3d12Fn = HRESULT(HLX_MSABI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+	using CreateDxgiFn  = decltype(&CreateDXGIFactory1);
+	using CreateD3d12Fn = decltype(&D3D12CreateDevice);
 	auto create_dxgi    = (CreateDxgiFn)GetProcAddress(dxgi_lib, "CreateDXGIFactory1");
 	auto create_d3d12   = (CreateD3d12Fn)GetProcAddress(d3d12_lib, "D3D12CreateDevice");
 	if (!create_dxgi || !create_d3d12) return 6;
@@ -227,6 +382,15 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 	CheckHr(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "queue");
 	printf("HLX_SERVER queue %s (backend=d3d12)\n", compute_queue ? "compute" : "direct");
 	fflush(stdout);
+	const bool      want_submitted = (lay.pad & kLayoutWantSubmitted) != 0;
+	const bool      want_start     = (lay.pad & kLayoutEarlyStart) != 0;
+	D3d12NativeSync native;
+	if (want_submitted || want_start) native.Init(dev, queue);
+	if (want_submitted) printf("HLX_SERVER early release: a note after each submission%s\n", native.can_flush ? "" : " (unflushed)");
+	if (want_start) {
+		printf("HLX_SERVER early start: %s\n", native.can_start ? "the job waits for the title's fence on the GPU"
+		                                                         : "host semaphore import unavailable, the fence is waited for on the CPU");
+	}
 
 	ID3D12CommandAllocator*    alloc[2] {};
 	ID3D12GraphicsCommandList* list = nullptr;
@@ -240,40 +404,48 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 	UINT64 fenceVal = 0;
 	UINT64 tsFreq   = 0;
 	queue->GetTimestampFrequency(&tsFreq);
-	D3D12_QUERY_HEAP_DESC qh {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
-	ID3D12QueryHeap*      qheap = nullptr;
-	CheckHr(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&qheap)), "qheap");
-
+	const auto env_on = [](const char* name) {
+		const char* value = getenv(name);
+		return value != nullptr && value[0] == '1';
+	};
+	const bool        timing   = env_on("KYTY_HLX_TIMING");
+	const char*       log_path = getenv("KYTY_NATIVE_UPSCALER_LOG");
+	const bool        want_ts  = timing || env_on("KYTY_NATIVE_UPSCALER_STALL") || (log_path != nullptr && *log_path != '\0');
+	ID3D12QueryHeap*  qheap    = nullptr;
+	ID3D12Resource*   qbuf     = nullptr;
 	D3D12_HEAP_PROPERTIES def {};
 	def.Type = D3D12_HEAP_TYPE_DEFAULT;
-	D3D12_HEAP_PROPERTIES rb {};
-	rb.Type = D3D12_HEAP_TYPE_READBACK;
-	D3D12_RESOURCE_DESC qd2 {};
-	qd2.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-	qd2.Width            = 64;
-	qd2.Height           = 1;
-	qd2.DepthOrArraySize = 1;
-	qd2.MipLevels        = 1;
-	qd2.SampleDesc.Count = 1;
-	qd2.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	ID3D12Resource* qbuf = nullptr;
-	CheckHr(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &qd2, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qbuf)), "qbuf");
+	if (want_ts) {
+		D3D12_QUERY_HEAP_DESC qh {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+		CheckHr(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&qheap)), "qheap");
+		D3D12_HEAP_PROPERTIES rb {};
+		rb.Type = D3D12_HEAP_TYPE_READBACK;
+		D3D12_RESOURCE_DESC qd2 {};
+		qd2.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+		qd2.Width            = 64;
+		qd2.Height           = 1;
+		qd2.DepthOrArraySize = 1;
+		qd2.MipLevels        = 1;
+		qd2.SampleDesc.Count = 1;
+		qd2.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		CheckHr(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &qd2, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&qbuf)), "qbuf");
+	}
 
 	ID3D12Resource* tex[kRegions] {};
 	uint32_t        tex_w[kRegions] {};
-	int             fds[kRegions] {-1, -1, -1, -1, -1, -1};
-	LayoutReply     rep {kLayoutMagic, 0, {}};
+	int             fds[kRegions] {-1, -1, -1, -1, -1, -1, -1};
+	LayoutReply     rep {lay.magic, 0, {}};
 	WineVkInterop   vk;
 	if (!vk.Init()) return 7;
-	for (uint32_t i = 0; i < kRegions; i++) {
-		tex_w[i] = lay.r[i].w;
+	for (uint32_t i = 0; i < lay.count; i++) {
+		tex_w[i] = lay.At(i).w;
 		D3D12_RESOURCE_DESC d {};
 		d.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		d.Width            = lay.r[i].w;
-		d.Height           = lay.r[i].h;
+		d.Width            = lay.At(i).w;
+		d.Height           = lay.At(i).h;
 		d.DepthOrArraySize = 1;
 		d.MipLevels        = 1;
-		d.Format           = Gfx10ToDxgi(lay.r[i].format);
+		d.Format           = Gfx10ToDxgi(lay.At(i).format);
 		d.SampleDesc.Count = 1;
 		d.Flags            = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 		if (d.Format == DXGI_FORMAT_UNKNOWN) return 8;
@@ -281,12 +453,14 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		        "shared texture");
 		HANDLE h = nullptr;
 		CheckHr(dev->CreateSharedHandle(tex[i], nullptr, GENERIC_ALL, nullptr, &h), "shared texture handle");
-		fds[i] = vk.ImportAndExport(h, Gfx10ToVkF(lay.r[i].format), lay.r[i].w, lay.r[i].h, &rep.size[i]);
+		fds[i] = vk.ImportAndExport(h, Gfx10ToVkF(lay.At(i).format), lay.At(i).w, lay.At(i).h, &rep.size[i]);
 		if (fds[i] < 0) rep.status = -1;
 	}
-	if (!HlxSendLayoutReply(conn, rep, fds)) return 7;
+	if (!HlxSendLayoutReply(conn, lay, rep, fds)) return 7;
 
+#ifndef HLX_FSR_ONLY
 	HlxDlss    dlss;
+#endif
 	CreateFn   create   = nullptr;
 	DispatchFn dispatch = nullptr;
 	QueryFn    query    = nullptr;
@@ -322,6 +496,19 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			ctx = nullptr;
 			return st;
 		}
+		if (query) {
+			ffxQueryGetProviderVersion pv {};
+			pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+			if (query(&ctx, &pv.header) == 0 && pv.versionName) printf("HLX_SERVER provider %s (d3d12)\n", pv.versionName);
+			ffxQueryDescUpscaleGetResourceRequirements qr {};
+			qr.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
+			const uint32_t qst = query(&ctx, &qr.header);
+			if (qst == 0)
+				printf("HLX_SERVER resources required=0x%llx optional=0x%llx (d3d12)\n",
+				       (unsigned long long)qr.required_resources, (unsigned long long)qr.optional_resources);
+			else
+				printf("HLX_SERVER resources query status=%u (d3d12)\n", (unsigned)qst);
+		}
 		return 0;
 	};
 	auto drop_fsr4 = [&]() {
@@ -331,7 +518,6 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		}
 	};
 
-	static const bool timing = getenv("KYTY_HLX_TIMING") != nullptr;
 	float             last_gpu_total = 0.0f, last_gpu_hlx = 0.0f;
 	auto record_frame = [&](const Frame& f, ssize_t got, uint64_t frame_idx, bool sample_ts) -> unsigned {
 		ID3D12CommandAllocator* cur_alloc = alloc[frame_idx & 1u];
@@ -339,11 +525,13 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		list->Reset(cur_alloc, nullptr);
 		if (sample_ts) {
 			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
 		}
 		unsigned st = 0;
-		if (f.backend == 1) {
+		if (lay.magic == HlxWire::kSeven && f.backend != 0) {
+			st = 3u; // No seven-region NGX contract.
+		} else if (f.backend == 1) {
 			drop_fsr4();
+#ifndef HLX_FSR_ONLY
 			st = dlss_path && dlss.Load(dlss_path, preloaded_dlss, dlss_appdata ? dlss_appdata : "C:\\", dev)
 			         ? (dlss.Evaluate(list, tex, tex_w, f.rw, f.rh, f.ow, f.oh, f.jitter, f.mv_scale, f.pre_exposure, f.frame_ms,
 			                          f.reset != 0, lay.flags, got == (ssize_t)sizeof(f) && f.sharpen != 0 ? f.sharpness : 0.0f) ==
@@ -351,20 +539,27 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			                ? 0u
 			                : 2u)
 			         : 3u;
+#else
+			st = 3u; // unsupported backend, also on a live switch
+#endif
 		} else {
+#ifndef HLX_FSR_ONLY
 			if (dlss.handle != nullptr && dlss.release != nullptr) {
 				dlss.release(dlss.handle);
 				dlss.handle = nullptr;
 				dlss.cw = dlss.ch = dlss.cow = dlss.coh = 0;
 			}
+#endif
 			st = ensure_fsr4();
 			if (st == 0) {
 				ffxDispatchDescUpscale d {};
+				d.flags = HlxDispatchFlags(lay.flags);
 				d.header.type                = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 				d.commandList                = list;
 				d.color                      = ffxApiGetResourceDX12(tex[kColor]);
 				d.depth                      = ffxApiGetResourceDX12(tex[kDepth]);
 				d.motionVectors              = ffxApiGetResourceDX12(tex[kMotion]);
+				if (lay.magic == HlxWire::kSeven) d.exposure = ffxApiGetResourceDX12(tex[kExposure]);
 				if (tex_w[kReactive] > 1) d.reactive = ffxApiGetResourceDX12(tex[kReactive]);
 				if (tex_w[kComposition] > 1) d.transparencyAndComposition = ffxApiGetResourceDX12(tex[kComposition]);
 				d.output                     = ffxApiGetResourceDX12(tex[kOutput], FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -375,7 +570,11 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.frameTimeDelta             = f.frame_ms;
 				d.preExposure                = f.pre_exposure > 0 ? f.pre_exposure : 1.0f;
 				d.reset                      = f.reset != 0;
-				const bool cam = got == (ssize_t)sizeof(f) && std::isfinite(f.camera_near) && std::isfinite(f.camera_far) &&
+				static const bool title_camera = [] {
+					const char* v = getenv("KYTY_HLX_TITLE_CAMERA");
+					return v == nullptr || v[0] != '0';
+				}();
+				const bool cam = title_camera && got == (ssize_t)sizeof(f) && std::isfinite(f.camera_near) && std::isfinite(f.camera_far) &&
 				                 f.camera_near > 0 && f.camera_far > 0 && f.fov_y > 0 && f.fov_y < 3.14159f;
 				d.cameraNear              = cam ? f.camera_near : 1e30f;
 				d.cameraFar               = cam ? f.camera_far : 0.1f;
@@ -384,49 +583,77 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 				d.enableSharpening        = got == (ssize_t)sizeof(f) && f.sharpen != 0 && f.sharpness >= 0 && f.sharpness <= 1;
 				d.sharpness               = d.enableSharpening ? f.sharpness : 0.0f;
 				st                        = dispatch(&ctx, &d.header);
+				if (lay.magic == HlxWire::kSeven || frame_idx < 3 || frame_idx % 300 == 0) HlxTraceDispatch(f.id, d, lay.flags, st);
 			}
 		}
 		if (sample_ts) {
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
-			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
-			list->ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, qbuf, 0);
+			list->EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+			list->ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qbuf, 0);
 		}
 		CheckHr(list->Close(), "close");
 		return st;
 	};
-	auto execute_and_reply = [&](const Frame& f, unsigned st, uint64_t frame_idx, bool sample_ts, double c0, double, double prep_ms) -> bool {
+	auto execute_and_reply = [&](const Frame& f, unsigned st, uint64_t frame_idx, bool sample_ts, double c0, double, double prep_ms,
+	                             int wait_fd = -1) -> bool {
+		const bool had_wait = wait_fd >= 0;
+		if (wait_fd >= 0 && !native.GpuWait(wait_fd)) { // (GpuWait owns the fd when it succeeds)
+			if (fcntl(wait_fd, F_GETFD) >= 0) {
+				pollfd pf {wait_fd, POLLIN, 0};
+				poll(&pf, 1, 2000);
+				close(wait_fd);
+			}
+		}
 		ID3D12CommandList* lists[] = {list};
 		queue->ExecuteCommandLists(1, lists);
 		queue->Signal(fence, ++fenceVal);
+		if (want_submitted) {
+			native.Flush();
+			Submitted sub {kSubmittedMagic, want_start && native.can_start ? 2 : 0, f.id}; // status bit 1: takes kGoFenceMagic
+			ssize_t   ss;
+			do {
+				ss = send(conn, &sub, sizeof(sub), MSG_NOSIGNAL);
+			} while (ss < 0 && errno == EINTR);
+		}
 		DWORD wait = WAIT_OBJECT_0;
 		if (fence->GetCompletedValue() < fenceVal) {
 			fence->SetEventOnCompletion(fenceVal, event);
-			wait = WaitForSingleObject(event, 500);
+			wait = WaitForSingleObject(event, had_wait ? 2000 : 500);
 		}
 		Done done {kDoneMagic, (st == 0 && wait == WAIT_OBJECT_0 && dev->GetDeviceRemovedReason() == S_OK) ? 0 : -1, f.id,
 		           last_gpu_total, last_gpu_hlx, 0, 0};
 		if (sample_ts && done.status == 0) {
 			uint64_t* ts = nullptr;
 			if (SUCCEEDED(qbuf->Map(0, nullptr, (void**)&ts))) {
-				last_gpu_total    = (float)((ts[3] - ts[0]) * 1000.0 / tsFreq);
-				last_gpu_hlx      = (float)((ts[2] - ts[1]) * 1000.0 / tsFreq);
+				last_gpu_total    = (float)((ts[1] - ts[0]) * 1000.0 / tsFreq);
+				last_gpu_hlx      = last_gpu_total;
 				done.gpu_ms_total = last_gpu_total;
 				done.gpu_ms_hlx   = last_gpu_hlx;
+				if (tsFreq == 100000000ull) { // the raw GPU clock Kyty splits its stall with (BC-250: 100 MHz)
+					done.gpu_ts_begin = ts[0];
+					done.gpu_ts_end   = ts[1];
+				}
 				qbuf->Unmap(0, nullptr);
 			}
 		}
-		done.cpu_ms = (float)(HlxNow() - c0);
+		done.cpu_ms = timing ? (float)(HlxNow() - c0) : 0.0f;
 		ssize_t sent;
 		do {
 			sent = send(conn, &done, sizeof(done), MSG_NOSIGNAL);
 		} while (sent < 0 && errno == EINTR);
 		if (sent != (ssize_t)sizeof(done)) return false;
-		if (frame_idx < 4 || frame_idx % 600 == 0 || done.status != 0)
+		if ((qheap != nullptr && (frame_idx < 4 || frame_idx % 600 == 0)) || done.status != 0)
 			printf("HLX_SERVER frame id=%llu backend=%s status=%d dispatch=%u render=%ux%u output=%ux%u gpu_total=%.3f gpu_hlx=%.3f cpu=%.3f reset=%u%s\n",
 			       (unsigned long long)f.id, f.backend == 1 ? "dlss_e_dx12" : "fsr4_dx12", done.status, st, f.rw, f.rh, f.ow, f.oh,
 			       done.gpu_ms_total, done.gpu_ms_hlx, done.cpu_ms, f.reset, prep_ms > 0.0 ? " (prerecorded)" : "");
 		return done.status == 0;
 	};
+	// KYTY_HLX_RT=1: parity with the Vulkan path (SCHED_FIFO 15 on the frame loop).
+	if (env_on("KYTY_HLX_RT")) {
+		struct sched_param sp {};
+		sp.sched_priority = 15;
+		const int r       = sched_setscheduler(0, SCHED_FIFO | 0x40000000 /* SCHED_RESET_ON_FORK */, &sp);
+		printf("HLX_SERVER KYTY_HLX_RT (d3d12): frame loop %s\n", r == 0 ? "SCHED_FIFO 15" : strerror(errno));
+	}
 	bool     prepared       = false;
 	uint64_t prep_id        = 0;
 	Frame    prep_f {};
@@ -440,10 +667,41 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 			GoMsg g;
 		} msg {};
 		ssize_t got;
-		do {
-			got = recv(conn, &msg, sizeof(msg), 0);
-		} while (got < 0 && errno == EINTR);
+		int     msg_fd = -1;
+		{
+			iovec  iov {&msg, sizeof(msg)};
+			char   ctl[CMSG_SPACE(sizeof(int))] {};
+			msghdr mh {};
+			mh.msg_iov        = &iov;
+			mh.msg_iovlen     = 1;
+			mh.msg_control    = ctl;
+			mh.msg_controllen = sizeof(ctl);
+			do {
+				got = recvmsg(conn, &mh, MSG_CMSG_CLOEXEC);
+			} while (got < 0 && errno == EINTR);
+			if (got > 0) {
+				if (cmsghdr* c = CMSG_FIRSTHDR(&mh); c != nullptr && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int))) {
+					memcpy(&msg_fd, CMSG_DATA(c), sizeof(int));
+				}
+			}
+		}
 		if (got == 0) break;
+		if (got == (ssize_t)sizeof(GoMsg) && msg.g.magic == kGoFenceMagic) {
+			// KYTY_HLX_EARLY_START: the prepared job goes now, waiting for the title's fence (msg_fd).
+			const double c0 = HlxNow();
+			if (!prepared || msg.g.id != prep_id || msg_fd < 0) {
+				if (msg_fd >= 0) close(msg_fd);
+				prepared = false;
+				Done bad {kDoneMagic, -1, msg.g.id, last_gpu_total, last_gpu_hlx, 0, 0};
+				send(conn, &bad, sizeof(bad), MSG_NOSIGNAL);
+				continue;
+			}
+			prepared = false;
+			if (!execute_and_reply(prep_f, prep_st, frames, prep_sample_ts, c0, c0, prep_record_ms, msg_fd)) break;
+			frames++;
+			continue;
+		}
+		if (msg_fd >= 0) close(msg_fd); // (no other message carries one)
 		if (got == (ssize_t)sizeof(GoMsg) && msg.g.magic == kGoMagic) {
 			if (msg.g.cancel != 0) {
 				if (prepared && msg.g.id == prep_id) prepared = false;
@@ -465,21 +723,21 @@ int RunD3D12Fallback(int conn, const Layout& lay, const char* fsr4_path, const c
 		    (msg.f.magic != kFrameMagic && msg.f.magic != kPrepMagic)) {
 			break;
 		}
-		const bool sample_ts = timing || frames < 4 || (frames % 30 == 0);
+		const bool sample_ts = qheap != nullptr && (timing || frames < 4 || (frames % 30 == 0));
 		if (msg.f.magic == kPrepMagic) {
-			const double p0 = HlxNow();
+			const double p0 = timing ? HlxNow() : 0.0;
 			prep_f          = msg.f;
 			prep_id         = msg.f.id;
 			prep_sample_ts  = sample_ts;
 			prep_st         = record_frame(prep_f, got, frames, sample_ts);
-			prep_record_ms  = HlxNow() - p0;
+			prep_record_ms  = timing ? HlxNow() - p0 : 0.0;
 			prepared        = true;
 			continue;
 		}
 		prepared        = false;
-		const double c0 = HlxNow();
+		const double c0 = timing ? HlxNow() : 0.0;
 		unsigned     st = record_frame(msg.f, got, frames, sample_ts);
-		const double c1 = HlxNow();
+		const double c1 = timing ? HlxNow() : 0.0;
 		if (!execute_and_reply(msg.f, st, frames, sample_ts, c0, c1, 0.0)) break;
 		frames++;
 	}

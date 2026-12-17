@@ -1,9 +1,14 @@
 #include "common/quietPlay.h"
+#include "diagnostics/criticalPath.h"
 #include "graphics/presentation/window/frameGen.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/performanceOverlay.h"
 
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/presentation/window/frameGenHistory.h"
+#include "graphics/native_gpu/upscaler/fgQuality.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
 #include "graphics/presentation/window/fgMvCheck.spv.h"
 
@@ -135,9 +140,10 @@ void BatchBarriers(vk::CommandBuffer command, const vk::ImageMemoryBarrier2* img
 	command.pipelineBarrier2(d);
 }
 
-FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written) {
-	const auto description =
+FfxResource ToResource(vk::Image image, const VkImageCreateInfo& info, const wchar_t* name, bool written, bool static_view = false) {
+	auto description =
 	    ffxGetImageResourceDescriptionVK(static_cast<VkImage>(image), info, written ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY);
+	if (static_view) description.flags = static_cast<FfxResourceFlags>(description.flags | KYTY_FFX_RESOURCE_FLAG_STATIC_VIEW);
 	return ffxGetResourceVK(static_cast<VkImage>(image), description, name,
 	                        written ? FFX_RESOURCE_STATE_UNORDERED_ACCESS : FFX_RESOURCE_STATE_COMPUTE_READ);
 }
@@ -182,6 +188,7 @@ bool Active() {
 struct Generator::Impl {
 	explicit Impl(GraphicContext& graphics): g(graphics) {}
 	~Impl() { Destroy(true); }
+	bool quiescent_release = false;
 
 	GraphicContext& g;
 
@@ -194,6 +201,7 @@ struct Generator::Impl {
 	uint32_t                                 shared = 0;
 	FfxResourceInternal                      flow_vectors {}, scene_change {}, dilated_depth {}, dilated_motion {}, previous_depth {};
 	bool                                     created = false, failed = false;
+	bool                                     flow_created = false, interpolation_created = false, shared_created = false;
 	vk::Extent2D                             display {}, max_render {};
 	vk::Format                               format = vk::Format::eUndefined;
 	bool                                     linear_source = false;
@@ -215,7 +223,9 @@ struct Generator::Impl {
 	vk::Buffer       buffer       = nullptr;
 	vk::DeviceMemory memory       = nullptr;
 	uint64_t         buffer_gen   = 0;
-	OwnedImage       depth, motion, flow_color;
+	OwnedImage       depth, motion;
+	vk::Extent2D     flow_extent {};
+	bool             direct_working_real = false;
 	// The frame without its UI (NativeUpscaler FgFrame::hudless; titles whose profile names their UI composite): FSR's
 	// currentBackBuffer_HUDLess, optical flow's and the vector check's source. Display format A2B10G10R10 only.
 	OwnedImage       hudless_images[2], hudless_full;
@@ -223,6 +233,7 @@ struct Generator::Impl {
 	OwnedImage& Hudless() { return hudless_images[hudless_index]; }
 	OwnedImage& PreviousHudless() { return hudless_images[hudless_index ^ 1u]; }
 	OwnedImage       working_current, working_previous, working_output;
+	bool             external_history = false;
 	bool             hudless_previous_valid = false;
 	bool             hudless_valid = false;
 
@@ -292,6 +303,7 @@ struct Generator::Impl {
 	uint64_t                            pair_id = 0;
 	bool                                fi_reset_pending = true;
 	int                                 pending_set = -1;
+	uint64_t last_submit_tick = 0; // all FG submissions, even frames without a guide
 	std::deque<std::pair<uint64_t, int>> held; // (tick, set) the presenter's submissions still read
 
 	// Optional GPU timestamp breakdown (KYTY_FRAMEGEN_TIMING=1): 4 ring slots x 8 timestamps, read back
@@ -303,6 +315,7 @@ struct Generator::Impl {
 	uint32_t                  ts_cursor      = 0;
 	int                       ts_active      = -1; // slot recorded in the current Begin..Record CB
 	std::deque<std::pair<uint64_t, uint32_t>> ts_inflight;
+	uint64_t                  ts_boundary[kTimingSlots] {};
 	double                    ts_sum[7] {};
 	uint32_t                  ts_samples = 0;
 
@@ -343,9 +356,9 @@ struct Generator::Impl {
 		command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, ts_pool,
 		                       static_cast<uint32_t>(ts_active) * kTimingQs + idx);
 	}
-	void TsRetire(const std::function<bool(uint64_t)>& done) {
+	void TsRetire(uint64_t completed) {
 		if (!ts_pool) return;
-		while (!ts_inflight.empty() && done(ts_inflight.front().first)) {
+		while (!ts_inflight.empty() && ts_inflight.front().first <= completed) {
 			const uint32_t slot = ts_inflight.front().second;
 			ts_inflight.pop_front();
 			uint64_t q[kTimingQs] {};
@@ -353,12 +366,23 @@ struct Generator::Impl {
 			    ts_pool, slot * kTimingQs, kTimingQs, sizeof(q), q, sizeof(uint64_t), vk::QueryResultFlagBits::e64);
 			if (rc == vk::Result::eSuccess && q[7] >= q[0]) {
 				const double s = ts_ns_per_tick * 1e-6; // ms per tick
-				ts_sum[0] += (q[7] - q[0]) * s; // total
+				const double total_ms  = (q[7] - q[0]) * s;
+				if (auto* trace = Kyty::CriticalPath::Get()) {
+					// Raw Vulkan timestamps are a separate clock. Only convert their difference.
+					trace->Put(Kyty::CriticalPath::Event::FgGpu, ts_boundary[slot], q[0], q[7],
+					           static_cast<uint64_t>(total_ms * 1e6 + 0.5), Kyty::CriticalPath::Now());
+				}
+				const double oflow_ms  = (q[5] - q[4]) * s;
+				const double interp_ms = (q[6] - q[5]) * s;
+				PerformanceOverlayRecordFrameGenGpuMs(static_cast<float>(total_ms),
+				                                      static_cast<float>(oflow_ms),
+				                                      static_cast<float>(interp_ms));
+				ts_sum[0] += total_ms;          // total
 				ts_sum[1] += (q[1] - q[0]) * s; // copy + downsample
 				ts_sum[2] += (q[2] - q[1]) * s; // mvcheck
 				ts_sum[3] += (q[4] - q[3]) * s; // prepare
-				ts_sum[4] += (q[5] - q[4]) * s; // optical flow
-				ts_sum[5] += (q[6] - q[5]) * s; // interpolation
+				ts_sum[4] += oflow_ms;          // optical flow
+				ts_sum[5] += interp_ms;         // interpolation
 				ts_sum[6] += (q[7] - q[6]) * s; // upscale blit
 				if (++ts_samples % 120 == 0) {
 					std::fprintf(stderr,
@@ -377,24 +401,27 @@ struct Generator::Impl {
 	}
 
 	void DestroyContexts() {
-		if (!created) return;
-		auto& b = backend;
-		for (auto* r: {&flow_vectors, &scene_change, &dilated_depth, &dilated_motion, &previous_depth}) {
-			if (r->internalIndex) b.fpDestroyResource(&b, *r, shared);
-			*r = {};
+		// Allocation can fail between any two SDK calls. Release each completed
+		// step, even when the full generator never reached the ready state.
+		if (shared_created) {
+			auto& b = backend;
+			for (auto* r: {&flow_vectors, &scene_change, &dilated_depth, &dilated_motion, &previous_depth}) {
+				if (r->internalIndex) b.fpDestroyResource(&b, *r, shared);
+				*r = {};
+			}
+			b.fpDestroyBackendContext(&b, shared);
 		}
-		b.fpDestroyBackendContext(&b, shared);
-		ffxFrameInterpolationContextDestroy(&interpolation);
-		ffxOpticalflowContextDestroy(&optical_flow);
-		created = false;
+		if (interpolation_created) ffxFrameInterpolationContextDestroy(&interpolation);
+		if (flow_created) ffxOpticalflowContextDestroy(&optical_flow);
+		created = shared_created = interpolation_created = flow_created = false;
 	}
 	void DestroyImage(OwnedImage& i) {
 		if (i.image.image != nullptr) g.DeleteImage(i.image);
 		i.layout = vk::ImageLayout::eUndefined;
 	}
 	void Destroy(bool all) {
-		if (created || depth.image.image != nullptr || (all && (buffer || working_current.image.image != nullptr ||
-		    working_previous.image.image != nullptr || working_output.image.image != nullptr))) {
+		if (!quiescent_release && (created || depth.image.image != nullptr || (all && (buffer || working_current.image.image != nullptr ||
+		    working_previous.image.image != nullptr || working_output.image.image != nullptr)))) {
 			WaitIdle();
 		}
 		DestroyContexts();
@@ -406,7 +433,8 @@ struct Generator::Impl {
 		hudless_valid = false;
 		DestroyImage(depth);
 		DestroyImage(motion);
-		DestroyImage(flow_color);
+		flow_extent = {};
+		direct_working_real = false;
 		DestroyImage(dump.raw_motion);
 		dump.raw_seq = 0;
 		if (all) {
@@ -432,14 +460,12 @@ struct Generator::Impl {
 	}
 
 	// The native side's guide buffer as a transfer source (same import as BufferCache's native sources).
-	bool EnsureBuffer() {
-		uint64_t size = 0, generation = 0;
-		const int fd = NativeUpscaler::FgBufferFd(&size, &generation);
+	bool EnsureBuffer(const NativeUpscaler::FgFrame& frame) {
+		// FgTake holds this allocation until the submission that reads it retires.
+		if (buffer && frame.buffer_generation == buffer_gen) return true;
+		uint64_t size = 0;
+		const int fd = NativeUpscaler::FgBufferFd(frame, &size);
 		if (fd < 0) return false;
-		if (buffer && generation == buffer_gen) {
-			::close(fd);
-			return true;
-		}
 		if (!g.dma_buf_import_enabled) {
 			::close(fd);
 			Report("the Vulkan device cannot import DMA-BUFs; off\n");
@@ -496,7 +522,7 @@ struct Generator::Impl {
 		}
 		buffer     = created_buffer.value;
 		memory     = allocated.value;
-		buffer_gen = generation;
+		buffer_gen = frame.buffer_generation;
 		Report("guide buffer imported: %llu MiB\n", static_cast<unsigned long long>(size >> 20u));
 		return true;
 	}
@@ -759,13 +785,13 @@ struct Generator::Impl {
 	} while (false)
 
 	// FidelityFX contexts and Kyty's images for this display size, format and render size.
-	bool EnsureResources(const Target& real, vk::Extent2D render) {
+	bool EnsureResources(const Target& real, vk::Extent2D render, bool fixed_history = false) {
 		if (linear_source != real.linear) {
 			linear_source = real.linear;
 			reset = true;
 			fi_reset_pending = true;
 		}
-		if (created && display == real.extent && format == real.format && hdr == hdr_wanted &&
+		if (created && (!external_history || fixed_history) && display == real.extent && format == real.format && hdr == hdr_wanted &&
 		    render.width <= max_render.width && render.height <= max_render.height) {
 			return true;
 		}
@@ -777,13 +803,14 @@ struct Generator::Impl {
 			const char* v = std::getenv("KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR");
 			return v != nullptr && std::strcmp(v, "4") == 0 ? 4u : 2u;
 		}();
+		const auto grid = NativeUpscaler::FgQuality::OpticalFlow(real.extent.width, real.extent.height, flow_divisor);
 		if (!MakeImage(depth, vk::Format::eR32Sfloat, cap, read) ||
-		    !MakeImage(motion, vk::Format::eR16G16Sfloat, cap, read | vk::ImageUsageFlagBits::eStorage) ||
-		    !MakeImage(flow_color, real.format, {std::max(real.extent.width / flow_divisor, 1u), std::max(real.extent.height / flow_divisor, 1u)}, read | vk::ImageUsageFlagBits::eTransferSrc)) {
+		    !MakeImage(motion, vk::Format::eR16G16Sfloat, cap, read | vk::ImageUsageFlagBits::eStorage)) {
 			Report("image allocation failed; off\n");
 			failed = true;
 			return false;
 		}
+		flow_extent = {grid.width, grid.height};
 		if (!scratch) {
 			device_context.vkDevice         = static_cast<VkDevice>(g.device);
 			device_context.vkPhysicalDevice = static_cast<VkPhysicalDevice>(g.physical_device);
@@ -800,8 +827,9 @@ struct Generator::Impl {
 		auto&                            b = backend;
 		FfxOpticalflowContextDescription flow {};
 		flow.backendInterface = b;
-		flow.resolution       = {flow_color.info.extent.width, flow_color.info.extent.height};
+		flow.resolution       = {flow_extent.width, flow_extent.height};
 		KYTY_FG_CHECK(ffxOpticalflowContextCreate(&optical_flow, &flow));
+		flow_created = true;
 		FfxFrameInterpolationContextDescription description {};
 		// The title's depth convention, from its profile (Yotei: inverted, finite; Demon's Souls: inverted, infinite).
 		// Optional override KYTY_FRAMEGEN_DEPTH_INFINITE=0|1 for controlled disocclusion A/B testing.
@@ -814,15 +842,42 @@ struct Generator::Impl {
 		description.flags = ((depth_flags & 1u) != 0 ? FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED : 0u) |
 		                    (depth_infinite ? FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INFINITE : 0u) |
 		                    (hdr_wanted ? FFX_FRAMEINTERPOLATION_ENABLE_HDR_COLOR_INPUT : 0u);
+		// In fixed 2x mode the previous HUD-less image is already the
+		// SDK's exact history. Alternate the two slots instead of copying
+		// the current one into a third-party history texture every frame.
+		if (NativeUpscaler::FgHasHudless() && (real.format == vk::Format::eA2B10G10R10UnormPack32 || real.format == vk::Format::eR8G8B8A8Unorm) &&
+		    !MakeImage(Hudless(), real.format, real.extent,
+		               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled)) {
+			Report("HUD-less image unavailable\n");
+			DestroyImage(Hudless());
+		}
+		if ((Dynamic() || fixed_history) && Hudless().image.image != nullptr && !MakeImage(PreviousHudless(), real.format, real.extent,
+		    vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled)) DestroyImage(PreviousHudless());
+		external_history = fixed_history && Hudless().image.image != nullptr && PreviousHudless().image.image != nullptr;
+		if (fixed_history && !external_history) {
+			Report("required HUD-less history unavailable; off\n");
+			failed = true;
+			return false;
+		}
+		if (external_history) description.flags |= KYTY_FI_EXTERNAL_HISTORY;
+		if (TimingWanted()) std::fprintf(stderr, "[frame generation] history=%s\n", external_history ? "native" : "SDK");
 		description.maxRenderSize                     = {cap.width, cap.height};
 		description.displaySize                       = {real.extent.width, real.extent.height};
 		description.backBufferFormat                  = ffxGetSurfaceFormatVK(static_cast<VkFormat>(real.format));
 		description.previousInterpolationSourceFormat = description.backBufferFormat;
 		description.backendInterface                  = b;
 		KYTY_FG_CHECK(ffxFrameInterpolationContextCreate(&interpolation, &description));
+		interpolation_created = true;
 		KYTY_FG_CHECK(b.fpCreateBackendContext(&b, FFX_EFFECT_SHAREDRESOURCES, nullptr, &shared));
+		shared_created = true;
 		FfxOpticalflowSharedResourceDescriptions flow_resources {};
 		KYTY_FG_CHECK(ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &flow_resources));
+		const auto& vectors = flow_resources.opticalFlowVector.resourceDescription;
+		if (vectors.width != grid.vectors_w || vectors.height != grid.vectors_h) {
+			Report("unexpected optical flow vector dimensions\n");
+			failed = true;
+			return false;
+		}
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowVector, shared, &flow_vectors));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &flow_resources.opticalFlowSCD, shared, &scene_change));
 		FfxFrameInterpolationSharedResourceDescriptions resources {};
@@ -830,14 +885,6 @@ struct Generator::Impl {
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.dilatedDepth, shared, &dilated_depth));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.dilatedMotionVectors, shared, &dilated_motion));
 		KYTY_FG_CHECK(b.fpCreateResource(&b, &resources.reconstructedPrevNearestDepth, shared, &previous_depth));
-		if (NativeUpscaler::FgHasHudless() && (real.format == vk::Format::eA2B10G10R10UnormPack32 || real.format == vk::Format::eR8G8B8A8Unorm) &&
-		    !MakeImage(Hudless(), real.format, real.extent,
-		               vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled)) {
-			Report("HUD-less image unavailable\n");
-			DestroyImage(Hudless());
-		}
-		if (Dynamic() && Hudless().image.image != nullptr && !MakeImage(PreviousHudless(), real.format, real.extent,
-		    vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled)) DestroyImage(PreviousHudless());
 		if (MvCheckWanted() && !MvCheckCreate(real.format, cap)) {
 			Report("motion-vector check unavailable (its resources could not be created)\n");
 			MvCheckDestroy();
@@ -848,35 +895,91 @@ struct Generator::Impl {
 		hdr        = hdr_wanted;
 		max_render = cap;
 		reset      = true;
-		Report("FSR 3.1 frame interpolation %ux%u, depth and motion up to %ux%u, optical flow %ux%u (FidelityFX SDK 1.1.4)\n",
-		       display.width, display.height, cap.width, cap.height, flow_color.info.extent.width, flow_color.info.extent.height);
+		const uint64_t bytes = MeasuredBytes();
+		Report("FSR 3.1 frame interpolation %ux%u, depth and motion up to %ux%u, optical flow %ux%u, history %s, %llu MiB allocated "
+		       "(FidelityFX SDK 1.1.4)\n",
+		       display.width, display.height, cap.width, cap.height, flow_extent.width, flow_extent.height,
+		       external_history ? "alternating HUD-less" : "SDK copy", static_cast<unsigned long long>(bytes >> 20u));
+		// The live session proves the interpolation height against this (no silent downgrade) and logs the real bytes.
+		NativeUpscaler::FgNotePresenterMemory(display.width, display.height, bytes);
 		return true;
 	}
 
-	bool Begin(vk::CommandBuffer command, const Target& real, bool working = false) {
-		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64) {
+	// What this generator really holds: FidelityFX's own accounting of its three effect contexts (the driver's
+	// requirement of each resource it allocated) and the driver's requirement of each of Kyty's images.
+	uint64_t MeasuredBytes() {
+		uint64_t total = 0;
+		FfxEffectMemoryUsage usage {};
+		if (interpolation_created && ffxFrameInterpolationContextGetGpuMemoryUsage(&interpolation, &usage) == FFX_OK) {
+			total += usage.totalUsageInBytes;
+		}
+		usage = {};
+		if (flow_created && ffxOpticalflowContextGetGpuMemoryUsage(&optical_flow, &usage) == FFX_OK) total += usage.totalUsageInBytes;
+		usage = {};
+		if (shared_created && backend.fpGetEffectGpuMemoryUsage != nullptr &&
+		    backend.fpGetEffectGpuMemoryUsage(&backend, shared, &usage) == FFX_OK) {
+			total += usage.totalUsageInBytes;
+		}
+		for (const OwnedImage* i: {&depth, &motion, &hudless_images[0], &hudless_images[1], &hudless_full, &working_current,
+		                           &working_previous, &working_output, &mvc_small[0], &mvc_small[1], &mvc_mask, &mvc_corr}) {
+			if (i->image.image != nullptr) total += g.device.getImageMemoryRequirements(i->image.image).size;
+		}
+		return total;
+	}
+
+	bool Begin(vk::CommandBuffer command, const Target& source_frame, bool working) {
+		if (failed || !Supported(source_frame.format) || source_frame.extent.width < 64 || source_frame.extent.height < 64) {
 			return false;
 		}
 
 		NativeUpscaler::FgFrame f {};
-		if (!NativeUpscaler::FgTake(last_seq, &f, real.guides)) {
+		if (!NativeUpscaler::FgTake(last_seq, &f, source_frame.guides)) {
 			reset = true; // a flip without this frame's guides: the history no longer follows the frames
 			return false;
 		}
-		if (f.seq != last_seq + 1 || f.reset) reset = true;
+		if (!History::Continuous(frame, f)) reset = true;
 		last_seq = f.seq;
 		frame    = f;
-		// The interpolator and its images are sized once, for the largest plane any frame can have (<= 720 lines).
+		// The interpolator and its images are sized once, for the largest plane in this guide allocation.
 		const vk::Extent2D render {std::max(f.capacity_w, f.depth.width), std::max(f.capacity_h, f.depth.height)};
-		if (!EnsureBuffer() || !EnsureResources(real, render) || f.depth.width != f.motion.width ||
-		    f.depth.height != f.motion.height || !std::isfinite(f.fov_y) || f.fov_y <= 0.0f || f.frame_ms <= 0.0f) {
+		Target real = source_frame;
+		// A flip without usable guides does not need a working-resolution copy of its color.
+		// Fixed 2x with strict HUD-less pairs (the live GTA routes), at a working height or at full output: the previous
+		// HUD-less image is exactly FSR's history, so two images alternate and the SDK's per-frame history copy (and its
+		// display-sized texture) is not made.
+		const bool strict = NativeUpscaler::FgRequiresHudless();
+		const auto lines = WorkingHeight();
+		if (strict && (!NativeUpscaler::FgQuality::MatchesSource(source_frame.extent.width, source_frame.extent.height, lines) ||
+		               !f.hudless_ok || f.hudless.height != lines || f.hudless.width != lines * 16u / 9u ||
+		               render.width > f.hudless.width || render.height > f.hudless.height)) {
 			NativeUpscaler::FgRelease(f.set);
 			reset = true;
 			return false;
 		}
+		if (f.depth.width != f.motion.width || f.depth.height != f.motion.height || !History::Valid(f)) {
+			NativeUpscaler::FgRelease(f.set);
+			reset = true;
+			return false;
+		}
+		// In strict HUD-less working mode (e.g. 4K real -> 1440p FG), HUD-less is already natively at working
+		// resolution and only INPAINTING reads the real composite (via bilinear UV in LoadPresentBackbuffer).
+		// Skip allocating and blitting working_current completely.
+		const bool direct_work = working && strict && !Dynamic() && !DumpWanted();
+		if (direct_work) {
+			real.extent = {static_cast<uint32_t>(static_cast<uint64_t>(source_frame.extent.width) * lines / source_frame.extent.height), lines};
+		}
+		if (!EnsureBuffer(f) || (working && !direct_work && !WorkingTarget(source_frame, working_current, &real)) || real.extent.width < 64 ||
+		    !EnsureResources(real, render, strict)) {
+			if (strict) failed = true;
+			NativeUpscaler::FgRelease(f.set);
+			reset = true;
+			return false;
+		}
+		direct_working_real = direct_work;
 		pending_set = f.set;
-		if (working) {
-			CopyInputs(command, real, f);
+		if (working || external_history) {
+			// (Full output and direct strict working: the same copies without a real->working_current blit.)
+			CopyInputs(command, real, f, (working && !direct_work) ? &source_frame : nullptr);
 			return true;
 		}
 
@@ -897,9 +1000,9 @@ struct Generator::Impl {
 		bb.buffer              = buffer;
 		bb.offset              = 0;
 		bb.size                = VK_WHOLE_SIZE;
-		std::array<vk::ImageMemoryBarrier2, 5> pre {};
+		std::array<vk::ImageMemoryBarrier2, 4> pre {};
 		uint32_t pre_n = 0;
-		for (auto* i: {&depth, &motion, &flow_color}) {
+		for (auto* i: {&depth, &motion}) {
 			pre[pre_n++] = MakeImageBarrier(i->image.image, L::eUndefined, L::eTransferDstOptimal, S::eComputeShader | S::eTransfer,
 			                                A::eShaderRead | A::eTransferRead, S::eTransfer, A::eTransferWrite);
 		}
@@ -917,22 +1020,16 @@ struct Generator::Impl {
 		DumpRawMotion(command, f);
 		if (hudless_valid) {
 			CopyGuide(command, Hudless(), f.hudless);
-			Barrier(command, Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
-			        S::eTransfer, A::eTransferRead);
+			if (mvc_ready) {
+				Barrier(command, Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
+				        S::eTransfer, A::eTransferRead);
+			}
 		}
-		const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, real.usage, real.guides, real.linear} : real;
-		// Issue both downsampling blits from `source` back-to-back while it is hot in L2 cache.
-		Blit(command, source.image, real.extent, flow_color.image.image, {flow_color.info.extent.width, flow_color.info.extent.height});
-		const bool chain_mvc = mvc_ready && flow_color.info.extent.width >= f.depth.width && flow_color.info.extent.height >= f.depth.height;
-		if (chain_mvc) {
-			Barrier(command, flow_color.image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
-			        S::eTransfer, A::eTransferRead);
-			Blit(command, flow_color.image.image, {flow_color.info.extent.width, flow_color.info.extent.height},
-			     mvc_small[mvc_parity].image.image, {f.depth.width, f.depth.height});
-		} else if (mvc_ready) {
+		if (mvc_ready) {
+			const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, real.usage, real.guides, real.linear} : real;
 			Blit(command, source.image, real.extent, mvc_small[mvc_parity].image.image, {f.depth.width, f.depth.height});
 		}
-		std::array<vk::ImageMemoryBarrier2, 7> post {};
+		std::array<vk::ImageMemoryBarrier2, 6> post {};
 		uint32_t post_n = 0;
 		post[post_n++] = MakeImageBarrier(depth.image.image, L::eTransferDstOptimal, L::eShaderReadOnlyOptimal, S::eTransfer,
 		                                  A::eTransferWrite, S::eComputeShader, A::eShaderRead);
@@ -941,13 +1038,10 @@ struct Generator::Impl {
 		                                  mvc_run ? L::eGeneral : L::eShaderReadOnlyOptimal, S::eTransfer, A::eTransferWrite,
 		                                  S::eComputeShader, mvc_run ? (A::eShaderRead | A::eShaderWrite) : A::eShaderRead);
 		motion.layout = L::eShaderReadOnlyOptimal;
-		post[post_n++] = MakeImageBarrier(flow_color.image.image, chain_mvc ? L::eTransferSrcOptimal : L::eTransferDstOptimal,
-		                                  L::eShaderReadOnlyOptimal, S::eTransfer, chain_mvc ? A::eTransferRead : A::eTransferWrite,
-		                                  S::eComputeShader, A::eShaderRead);
-		flow_color.layout = L::eShaderReadOnlyOptimal;
 		if (hudless_valid) {
-			post[post_n++] = MakeImageBarrier(Hudless().image.image, L::eTransferSrcOptimal, L::eShaderReadOnlyOptimal, S::eTransfer,
-			                                  A::eTransferRead, S::eComputeShader, A::eShaderRead);
+			post[post_n++] = MakeImageBarrier(Hudless().image.image, mvc_ready ? L::eTransferSrcOptimal : L::eTransferDstOptimal,
+			                                  L::eShaderReadOnlyOptimal, S::eTransfer,
+			                                  mvc_ready ? A::eTransferRead : A::eTransferWrite, S::eComputeShader, A::eShaderRead);
 			Hudless().layout = L::eShaderReadOnlyOptimal;
 		}
 		if (mvc_ready) {
@@ -967,12 +1061,9 @@ struct Generator::Impl {
 		return true;
 	}
 
-	static uint32_t WorkingHeight() {
-		static const uint32_t h = [] { const char* v = std::getenv("KYTY_FRAMEGEN_WORKING_HEIGHT");
-			const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 0u;
-			return n == 720 || n == 1080 || n == 1296 || n == 1440 ? n : 0u; }();
-		return h;
-	}
+	// The native side's value (the same KYTY_FRAMEGEN_WORKING_HEIGHT parse; live FG: the render height FG allocated at),
+	// so the generated-frame size always matches the HUD-less slots the native side wrote.
+	static uint32_t WorkingHeight() { return NativeUpscaler::FgPresenterWorkingHeight(); }
 	bool UsesWorking(const Target& real) const { return WorkingHeight() != 0 && real.extent.height > WorkingHeight(); }
 	vk::Extent2D OutputExtent(vk::Extent2D real) const {
 		const uint32_t wh = WorkingHeight();
@@ -992,10 +1083,16 @@ struct Generator::Impl {
 		b.dstOffsets[1] = vk::Offset3D {static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), 1};
 		command.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst, vk::ImageLayout::eTransferDstOptimal, b, vk::Filter::eLinear);
 	}
-	bool Downsample(vk::CommandBuffer command, const Target& src, OwnedImage& dst, vk::ImageLayout source_layout,
-	                vk::ImageLayout result_layout, Target* result) {
+	bool WorkingTarget(const Target& src, OwnedImage& dst, Target* result) {
 		const vk::Extent2D e {static_cast<uint32_t>(static_cast<uint64_t>(src.extent.width) * WorkingHeight() / src.extent.height), WorkingHeight()};
 		if (!WorkingImage(dst, src.format, e)) return false;
+		*result = {dst.image.image, src.format, e, dst.image.usage, src.guides, src.linear};
+		return true;
+	}
+
+	bool Downsample(vk::CommandBuffer command, const Target& src, OwnedImage& dst, vk::ImageLayout source_layout,
+	                vk::ImageLayout result_layout, Target* result) {
+		if (!WorkingTarget(src, dst, result)) return false;
 		using S = vk::PipelineStageFlagBits2; using A = vk::AccessFlagBits2; using L = vk::ImageLayout;
 		std::array<vk::ImageMemoryBarrier2, 2> pre {};
 		uint32_t pre_n = 0;
@@ -1006,7 +1103,7 @@ struct Generator::Impl {
 		pre[pre_n++] = MakeImageBarrier(dst.image.image, L::eUndefined, L::eTransferDstOptimal, S::eComputeShader | S::eTransfer,
 		                                A::eShaderRead | A::eTransferRead, S::eTransfer, A::eTransferWrite);
 		BatchBarriers(command, pre.data(), pre_n);
-		Blit(command, src.image, src.extent, dst.image.image, e);
+		Blit(command, src.image, src.extent, dst.image.image, result->extent);
 		std::array<vk::ImageMemoryBarrier2, 2> post {};
 		uint32_t post_n = 0;
 		post[post_n++] = MakeImageBarrier(dst.image.image, L::eTransferDstOptimal, result_layout, S::eTransfer, A::eTransferWrite,
@@ -1018,22 +1115,30 @@ struct Generator::Impl {
 			                                  S::eComputeShader, A::eShaderRead);
 		}
 		BatchBarriers(command, post.data(), post_n);
-		*result = {dst.image.image, src.format, e, dst.image.usage, src.guides, src.linear};
 		return true;
 	}
 
 	// The guides into Kyty's images and the half-size copy of `real` (TRANSFER_SRC_OPTIMAL) for optical flow.
 	bool WorkingRecord(vk::CommandBuffer command, const Target& real, const Target& output, bool fixed, float phase = 0.5f) {
 	auto& i = *this;
+	if (fixed && i.direct_working_real && output.extent == i.display) {
+		// Direct strict HUD-less working mode: `real` is already eShaderReadOnlyOptimal at full resolution
+		// and LoadPresentBackbuffer samples it via hardware bilinear UV; zero working_current copy.
+		const bool ok = i.Record(command, real, output);
+		TsMark(command, 7);
+		return ok;
+	}
 	const vk::Extent2D e {i.working_current.info.extent.width, i.working_current.info.extent.height};
 	using S = vk::PipelineStageFlagBits2; using A = vk::AccessFlagBits2; using L = vk::ImageLayout;
 	// Direct working-resolution output: caller already allocated `output` at working extent (in eGeneral).
 	// Skips `working_output` allocation and the redundant intermediate 1440p->4K blit; Swapchain blits directly.
 	if (output.extent.width == e.width && output.extent.height == e.height) {
-		Barrier(command, i.working_current.image.image, i.working_current.layout, L::eShaderReadOnlyOptimal,
-		        S::eTransfer | S::eComputeShader, A::eTransferRead | A::eTransferWrite | A::eShaderRead,
-		        S::eComputeShader, A::eShaderRead);
-		i.working_current.layout = L::eShaderReadOnlyOptimal;
+		if (i.working_current.layout != L::eShaderReadOnlyOptimal) {
+			Barrier(command, i.working_current.image.image, i.working_current.layout, L::eShaderReadOnlyOptimal,
+			        S::eTransfer | S::eComputeShader, A::eTransferRead | A::eTransferWrite | A::eShaderRead,
+			        S::eComputeShader, A::eShaderRead);
+			i.working_current.layout = L::eShaderReadOnlyOptimal;
+		}
 		const Target cur {i.working_current.image.image, real.format, e, i.working_current.image.usage, real.guides, real.linear};
 		const bool ok = fixed ? i.Record(command, cur, output) : i.Generate(command, cur, output, phase);
 		TsMark(command, 7);
@@ -1067,7 +1172,8 @@ struct Generator::Impl {
 	return true;
 	}
 
-	void CopyInputs(vk::CommandBuffer command, const Target& real, const NativeUpscaler::FgFrame& f) {
+	void CopyInputs(vk::CommandBuffer command, const Target& real, const NativeUpscaler::FgFrame& f,
+	                const Target* downsample = nullptr) {
 		using S = vk::PipelineStageFlagBits2; using A = vk::AccessFlagBits2; using L = vk::ImageLayout;
 		hudless_previous_valid = hudless_valid;
 		if (hudless_images[1].image.image != nullptr) hudless_index ^= 1u;
@@ -1088,7 +1194,7 @@ struct Generator::Impl {
 		bb.size                = VK_WHOLE_SIZE;
 		std::array<vk::ImageMemoryBarrier2, 6> pre {};
 		uint32_t pre_n = 0;
-		for (auto* i: {&depth, &motion, &flow_color}) {
+		for (auto* i: {&depth, &motion}) {
 			pre[pre_n++] = MakeImageBarrier(i->image.image, L::eUndefined, L::eTransferDstOptimal, S::eComputeShader | S::eTransfer,
 			                                A::eShaderRead | A::eTransferRead, S::eTransfer, A::eTransferWrite);
 		}
@@ -1105,42 +1211,53 @@ struct Generator::Impl {
 			pre[pre_n++] = MakeImageBarrier(mvc_small[mvc_parity].image.image, L::eUndefined, L::eTransferDstOptimal, S::eComputeShader,
 			                                A::eShaderRead, S::eTransfer, A::eTransferWrite);
 		}
+		// Fixed FG can batch the working color with the guides. With a
+		// HUD-less source, only interpolation samples the working color.
+		if (downsample) {
+			pre[pre_n++] = MakeImageBarrier(real.image, L::eUndefined, L::eTransferDstOptimal, S::eComputeShader | S::eTransfer,
+			                                A::eShaderRead | A::eTransferRead, S::eTransfer, A::eTransferWrite);
+		}
 		BatchBarriers(command, pre.data(), pre_n, &bb, 1);
+		if (downsample) Blit(command, downsample->image, downsample->extent, real.image, real.extent);
 		CopyGuide(command, depth, f.depth);
 		CopyGuide(command, motion, f.motion);
 		DumpRawMotion(command, f);
 		if (direct_hl) {
 			// Same extent as working target (including native-downsampled fg_hudless.s): copy straight into Hudless().
 			CopyGuide(command, Hudless(), f.hudless);
-			Barrier(command, Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
-			        S::eTransfer, A::eTransferRead);
-			Hudless().layout = L::eTransferSrcOptimal;
-			hudless_valid    = true;
+			if (mvc_ready) {
+				Barrier(command, Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
+				        S::eTransfer, A::eTransferRead);
+				Hudless().layout = L::eTransferSrcOptimal;
+			} else {
+				Hudless().layout = L::eTransferDstOptimal;
+			}
+			hudless_valid = true;
 		} else if (scaled_hl) {
 			CopyGuide(command, hudless_full, f.hudless);
 			Barrier(command, hudless_full.image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
 			        S::eTransfer, A::eTransferRead);
 			Blit(command, hudless_full.image.image, {f.hudless.width, f.hudless.height}, Hudless().image.image, real.extent);
-			const std::array<vk::ImageMemoryBarrier2, 2> post_hl {
-			    MakeImageBarrier(hudless_full.image.image, L::eTransferSrcOptimal, L::eShaderReadOnlyOptimal, S::eTransfer, A::eTransferRead,
-			                     S::eTransfer, A::eTransferRead),
-			    MakeImageBarrier(Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
-			                     S::eTransfer, A::eTransferRead)};
-			BatchBarriers(command, post_hl.data(), 2);
+			if (mvc_ready) {
+				const std::array<vk::ImageMemoryBarrier2, 2> post_hl {
+				    MakeImageBarrier(hudless_full.image.image, L::eTransferSrcOptimal, L::eShaderReadOnlyOptimal, S::eTransfer, A::eTransferRead,
+				                     S::eTransfer, A::eTransferRead),
+				    MakeImageBarrier(Hudless().image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
+				                     S::eTransfer, A::eTransferRead)};
+				BatchBarriers(command, post_hl.data(), 2);
+				Hudless().layout = L::eTransferSrcOptimal;
+			} else {
+				Hudless().layout = L::eTransferDstOptimal;
+			}
 			hudless_full.layout = L::eShaderReadOnlyOptimal;
-			Hudless().layout    = L::eTransferSrcOptimal;
 			hudless_valid       = true;
 		}
-		const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, Hudless().image.usage, real.guides, real.linear} : real;
-		// Issue both downsampling blits from `source` back-to-back while it stays hot in L2 cache.
-		Blit(command, source.image, real.extent, flow_color.image.image, {flow_color.info.extent.width, flow_color.info.extent.height});
-		const bool chain_mvc = mvc_ready && flow_color.info.extent.width >= f.depth.width && flow_color.info.extent.height >= f.depth.height;
-		if (chain_mvc) {
-			Barrier(command, flow_color.image.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
+		if (downsample && !hudless_valid && mvc_ready) {
+			Barrier(command, real.image, L::eTransferDstOptimal, L::eTransferSrcOptimal, S::eTransfer, A::eTransferWrite,
 			        S::eTransfer, A::eTransferRead);
-			Blit(command, flow_color.image.image, {flow_color.info.extent.width, flow_color.info.extent.height},
-			     mvc_small[mvc_parity].image.image, {f.depth.width, f.depth.height});
-		} else if (mvc_ready) {
+		}
+		if (mvc_ready) {
+			const Target source = hudless_valid ? Target {Hudless().image.image, real.format, real.extent, Hudless().image.usage, real.guides, real.linear} : real;
 			Blit(command, source.image, real.extent, mvc_small[mvc_parity].image.image, {f.depth.width, f.depth.height});
 		}
 		std::array<vk::ImageMemoryBarrier2, 7> post {};
@@ -1152,13 +1269,10 @@ struct Generator::Impl {
 		                                  mvc_run ? L::eGeneral : L::eShaderReadOnlyOptimal, S::eTransfer, A::eTransferWrite,
 		                                  S::eComputeShader, mvc_run ? (A::eShaderRead | A::eShaderWrite) : A::eShaderRead);
 		motion.layout = L::eShaderReadOnlyOptimal;
-		post[post_n++] = MakeImageBarrier(flow_color.image.image, chain_mvc ? L::eTransferSrcOptimal : L::eTransferDstOptimal,
-		                                  L::eShaderReadOnlyOptimal, S::eTransfer, chain_mvc ? A::eTransferRead : A::eTransferWrite,
-		                                  S::eComputeShader, A::eShaderRead);
-		flow_color.layout = L::eShaderReadOnlyOptimal;
 		if (hudless_valid) {
-			post[post_n++] = MakeImageBarrier(Hudless().image.image, L::eTransferSrcOptimal, L::eShaderReadOnlyOptimal, S::eTransfer,
-			                                  A::eTransferRead, S::eComputeShader, A::eShaderRead);
+			post[post_n++] = MakeImageBarrier(Hudless().image.image, Hudless().layout, L::eShaderReadOnlyOptimal, S::eTransfer,
+			                                  Hudless().layout == L::eTransferSrcOptimal ? A::eTransferRead : A::eTransferWrite,
+			                                  S::eComputeShader, A::eShaderRead);
 			Hudless().layout = L::eShaderReadOnlyOptimal;
 		}
 		if (mvc_ready) {
@@ -1170,6 +1284,14 @@ struct Generator::Impl {
 				post[post_n++] = MakeImageBarrier(mvc_corr.image.image, L::eUndefined, L::eGeneral, S::eComputeShader, A::eShaderRead,
 				                                  S::eComputeShader, A::eShaderWrite);
 			}
+		}
+		if (downsample) {
+			const bool real_as_src = !hudless_valid && mvc_ready;
+			post[post_n++] = MakeImageBarrier(real.image, real_as_src ? L::eTransferSrcOptimal : L::eTransferDstOptimal,
+			                                  L::eShaderReadOnlyOptimal, S::eTransfer,
+			                                  real_as_src ? A::eTransferRead : A::eTransferWrite,
+			                                  S::eComputeShader, A::eShaderRead);
+			working_current.layout = L::eShaderReadOnlyOptimal;
 		}
 		BatchBarriers(command, post.data(), post_n);
 		TsMark(command, 1);
@@ -1188,7 +1310,7 @@ struct Generator::Impl {
 
 	bool Advance(vk::CommandBuffer command, const Target* prev, const Target& real, const NativeUpscaler::FgFrame& f, bool pair_reset) {
 		const vk::Extent2D render {std::max(f.capacity_w, f.depth.width), std::max(f.capacity_h, f.depth.height)};
-		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64 || !EnsureBuffer() ||
+		if (failed || !Supported(real.format) || real.extent.width < 64 || real.extent.height < 64 || !EnsureBuffer(f) ||
 		    !EnsureResources(real, render) || f.depth.width != f.motion.width || f.depth.height != f.motion.height ||
 		    !std::isfinite(f.fov_y) || f.fov_y <= 0.0f || f.frame_ms <= 0.0f) {
 			NativeUpscaler::FgRelease(f.set);
@@ -1224,7 +1346,8 @@ struct Generator::Impl {
 		KYTY_FG_CHECK2(ffxFrameInterpolationPrepare(&interpolation, &prepare));
 		FfxOpticalflowDispatchDescription flow {};
 		flow.commandList                = list;
-		flow.color                      = ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false);
+		flow.color                      = hudless_valid ? ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true)
+		                                                : ToResource(real.image, InfoOf(real.format, real.extent, real.usage), L"KytyFgColor", false);
 		flow.opticalFlowVector          = b.fpGetResource(&b, flow_vectors);
 		flow.opticalFlowSCD             = b.fpGetResource(&b, scene_change);
 		flow.reset                      = !cont;
@@ -1256,7 +1379,7 @@ struct Generator::Impl {
 		d.opticalFlowVector               = fv;
 		d.opticalFlowSceneChangeDetection = b.fpGetResource(&b, scene_change);
 		d.opticalFlowBufferSize           = {fv.description.width, fv.description.height};
-		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_color.info.extent.width), 1.0f / static_cast<float>(flow_color.info.extent.height)};
+		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_extent.width), 1.0f / static_cast<float>(flow_extent.height)};
 		d.opticalFlowBlockSize            = 8;
 		CameraParams(f, &d.cameraNear, &d.cameraFar, &d.cameraFovAngleVertical);
 		d.viewSpaceToMetersFactor         = 1.0f;
@@ -1285,7 +1408,8 @@ struct Generator::Impl {
 #undef KYTY_FG_CHECK2
 
 	bool Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-		if (failed || !created) return false;
+		if (failed || !created || output.extent != display || (!hudless_valid && real.extent != display) ||
+		    (NativeUpscaler::FgRequiresHudless() && !hudless_valid)) return false;
 		auto&      b     = backend;
 		const auto list  = ffxGetCommandListVK(static_cast<VkCommandBuffer>(command));
 		const auto color = ToResource(real.image, InfoOf(real.format, real.extent, real.usage), L"KytyFgColor", false);
@@ -1303,8 +1427,8 @@ struct Generator::Impl {
 		prepare.frameTimeDelta          = f.frame_ms;
 		CameraParams(f, &prepare.cameraNear, &prepare.cameraFar, &prepare.cameraFovAngleVertical);
 		prepare.viewSpaceToMetersFactor = 1.0f;
-		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false);
-		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false);
+		prepare.depth                   = ToResource(depth.image.image, depth.info, L"KytyFgDepth", false, true);
+		prepare.motionVectors           = ToResource(motion.image.image, motion.info, L"KytyFgMotion", false, true);
 		prepare.frameID                 = frame_id;
 		prepare.dilatedDepth            = dd;
 		prepare.dilatedMotionVectors    = dm;
@@ -1313,9 +1437,10 @@ struct Generator::Impl {
 		KYTY_FG_CHECK(ffxFrameInterpolationPrepare(&interpolation, &prepare));
 		TsMark(command, 4);
 
+		const auto hudless_res = hudless_valid ? ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false, true) : FfxResource {};
 		FfxOpticalflowDispatchDescription flow {};
 		flow.commandList                = list;
-		flow.color                      = ToResource(flow_color.image.image, flow_color.info, L"KytyFgFlowColor", false);
+		flow.color                      = hudless_valid ? hudless_res : color;
 		flow.opticalFlowVector          = fv;
 		flow.opticalFlowSCD             = fs;
 		flow.reset                      = reset;
@@ -1333,15 +1458,15 @@ struct Generator::Impl {
 		d.renderSize                      = {f.depth.width, f.depth.height};
 		d.currentBackBuffer               = color;
 		if (hudless_valid) { // FSR interpolates this and takes the UI from the real frame where they differ
-			d.currentBackBuffer_HUDLess = ToResource(Hudless().image.image, Hudless().info, L"KytyFgHudless", false);
+			d.currentBackBuffer_HUDLess = hudless_res;
 		}
 		d.output                          = out;
 		d.interpolationRect               = {0, 0, static_cast<int32_t>(display.width), static_cast<int32_t>(display.height)};
 		d.opticalFlowVector               = fv;
 		d.opticalFlowSceneChangeDetection = fs;
 		d.opticalFlowBufferSize           = {fv.description.width, fv.description.height};
-		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_color.info.extent.width),
-		                                     1.0f / static_cast<float>(flow_color.info.extent.height)};
+		d.opticalFlowScale                = {1.0f / static_cast<float>(flow_extent.width),
+		                                     1.0f / static_cast<float>(flow_extent.height)};
 		d.opticalFlowBlockSize            = 8;
 		CameraParams(f, &d.cameraNear, &d.cameraFar, &d.cameraFovAngleVertical);
 		d.viewSpaceToMetersFactor         = 1.0f;
@@ -1354,6 +1479,16 @@ struct Generator::Impl {
 		d.dilatedDepth                    = dd;
 		d.dilatedMotionVectors            = dm;
 		d.reconstructedPrevDepth          = pd;
+		FfxResource previous {};
+		if (external_history) {
+			// A gap or reset must never sample an uninitialized or stale slot.
+			if (reset || !hudless_previous_valid) {
+				d.kytyPreviousSource = &d.currentBackBuffer_HUDLess;
+			} else {
+				previous = ToResource(PreviousHudless().image.image, PreviousHudless().info, L"KytyFgPreviousHudless", false, true);
+				d.kytyPreviousSource = &previous;
+			}
+		}
 		SetLocal(d);
 		KYTY_FG_CHECK(ffxFrameInterpolationDispatch(&interpolation, &d));
 		TsMark(command, 6);
@@ -1682,7 +1817,7 @@ struct Generator::Impl {
 	}
 };
 
-Generator::Generator(GraphicContext& graphics): m_impl(std::make_unique<Impl>(graphics)) {}
+Generator::Generator(GraphicContext& graphics): m_impl(std::make_unique<Impl>(graphics)) { NativeUpscaler::FgPresenterInUse(true); }
 bool Generator::TakeGuides(NativeUpscaler::FgFrame* out, uint64_t boundary) {
 	if (m_impl->failed) return false;
 	NativeUpscaler::FgFrame f {};
@@ -1709,7 +1844,7 @@ bool Generator::Generate(vk::CommandBuffer command, const Target& real, const Ta
 	return m_impl->UsesWorking(real) ? m_impl->WorkingRecord(command, real, output, false, phase)
 	                               : m_impl->Generate(command, real, output, phase);
 }
-Generator::~Generator() = default;
+Generator::~Generator() { m_impl.reset(); NativeUpscaler::FgPresenterInUse(false); }
 
 void Generator::SetHdr(bool pq) {
 	m_impl->hdr_wanted = pq;
@@ -1718,46 +1853,61 @@ vk::Extent2D Generator::OutputExtent(vk::Extent2D real) const {
 	return m_impl->OutputExtent(real);
 }
 
+bool Generator::NeedsRealTransferSrc(const Target& real) const {
+	const bool working     = m_impl->UsesWorking(real);
+	const bool direct_work = working && NativeUpscaler::FgRequiresHudless() && !Dynamic() && !m_impl->DumpWanted();
+	return (working && !direct_work) || m_impl->MvCheckWanted();
+}
 bool Generator::Begin(vk::CommandBuffer command, const Target& real) {
 	m_impl->TsBegin(command);
-	bool ok = false;
-	if (!m_impl->UsesWorking(real)) {
-		ok = m_impl->Begin(command, real);
-	} else {
-		Target small {};
-		ok = m_impl->Downsample(command, real, m_impl->working_current, vk::ImageLayout::eTransferSrcOptimal,
-		                        vk::ImageLayout::eTransferSrcOptimal, &small) &&
-		     m_impl->Begin(command, small, true);
-	}
+	const bool ok = m_impl->Begin(command, real, m_impl->UsesWorking(real));
 	if (!ok) m_impl->ts_active = -1;
+	if (m_impl->failed) NativeUpscaler::FgPresenterFailed();
 	return ok;
 }
 bool Generator::Record(vk::CommandBuffer command, const Target& real, const Target& output) {
-	if (m_impl->UsesWorking(real)) return m_impl->WorkingRecord(command, real, output, true);
-	const bool ok = m_impl->Record(command, real, output);
-	m_impl->TsMark(command, 7);
+	const bool working = m_impl->UsesWorking(real);
+	const bool ok = working ? m_impl->WorkingRecord(command, real, output, true) : m_impl->Record(command, real, output);
+	if (!working) m_impl->TsMark(command, 7);
+	if (m_impl->failed) NativeUpscaler::FgPresenterFailed();
 	return ok;
 }
 void Generator::Submitted(uint64_t tick) {
+	m_impl->last_submit_tick = tick;
 	if (m_impl->pending_set >= 0) {
 		m_impl->held.emplace_back(tick, m_impl->pending_set);
 		m_impl->pending_set = -1;
 	}
 	if (m_impl->ts_active >= 0) {
+		m_impl->ts_boundary[m_impl->ts_active] = m_impl->frame.seq;
 		m_impl->ts_inflight.emplace_back(tick, static_cast<uint32_t>(m_impl->ts_active));
 		m_impl->ts_active = -1;
 	}
 }
-void Generator::Retire(const std::function<bool(uint64_t)>& done) {
+void Generator::Retire(MasterSemaphore& timeline) {
+	if (m_impl->last_submit_tick == 0) return;
+	uint64_t completed = timeline.KnownGpuTick();
+	if (completed < m_impl->last_submit_tick) {
+		timeline.Refresh();
+		completed = timeline.KnownGpuTick();
+	}
+	if (completed >= m_impl->last_submit_tick) m_impl->last_submit_tick = 0;
 	auto& held = m_impl->held;
-	while (!held.empty() && done(held.front().first)) {
+	while (!held.empty() && held.front().first <= completed) {
 		NativeUpscaler::FgRelease(held.front().second);
 		held.pop_front();
 	}
-	m_impl->TsRetire(done);
+	m_impl->TsRetire(completed);
 }
 void Generator::Reset() {
 	m_impl->reset = true;
+    m_impl->fi_reset_pending = true;
+}
+bool Generator::Quiescent() const {
+    return m_impl->last_submit_tick == 0 && m_impl->held.empty() && m_impl->pending_set < 0;
+}
+void Generator::ReleaseQuiescent() {
+    m_impl->quiescent_release = Quiescent();
 }
 bool Generator::DumpRecord(vk::CommandBuffer command, const Target& real, const Target& output) {
 	return m_impl->DumpRecord(command, real, output);
@@ -1787,6 +1937,9 @@ void Generator::SetHdr(bool) {}
 vk::Extent2D Generator::OutputExtent(vk::Extent2D real) const {
 	return real;
 }
+bool Generator::NeedsRealTransferSrc(const Target&) const {
+	return false;
+}
 bool Generator::Begin(vk::CommandBuffer, const Target&) {
 	return false;
 }
@@ -1804,8 +1957,10 @@ bool Generator::Advance(vk::CommandBuffer, const Target*, const Target&, const N
 bool Generator::Generate(vk::CommandBuffer, const Target&, const Target&, float) {
 	return false;
 }
-void Generator::Retire(const std::function<bool(uint64_t)>&) {}
+void Generator::Retire(MasterSemaphore&) {}
 void Generator::Reset() {}
+bool Generator::Quiescent() const { return true; }
+void Generator::ReleaseQuiescent() {}
 bool Generator::DumpRecord(vk::CommandBuffer, const Target&, const Target&) {
 	return false;
 }

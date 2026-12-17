@@ -137,7 +137,7 @@ public:
 
 	KYTY_CLASS_NO_COPY(Audio);
 
-	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format);
+	Id       AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format, int user_id = -1);
 	bool     AudioOutClose(Id handle);
 	bool     AudioOutValid(Id handle);
 	bool     AudioOutHasDevice(Id handle);
@@ -156,6 +156,7 @@ public:
 private:
 	struct PortOut {
 		bool        used        = false;
+		int         user_id = -1;
 		int         type        = 0;
 		uint32_t    samples_num = 0;
 		uint32_t    freq        = 0;
@@ -596,7 +597,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 	return true;
 }
 
-Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format) {
+Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, Format format, int user_id) {
 	if (freq == 0) {
 		return Id::Invalid();
 	}
@@ -609,6 +610,7 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
 
 			port.used        = true;
 			port.type        = type;
+			port.user_id     = user_id;
 			port.samples_num = samples_num;
 			port.freq        = freq;
 			port.format      = format;
@@ -748,7 +750,7 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
 			// Keep the stream alive against close and volume changes.
 			Common::LockGuard lock(m_mutex);
 			controller_queued_us = Controller::DualSenseHaptics::Queue(
-			    port.haptics, Controller::GetActiveControllerId(), params[i].data, port.samples_num,
+			    port.haptics, Controller::GetActiveControllerIdForUser(port.user_id), params[i].data, port.samples_num,
 			    static_cast<uint32_t>(port.channels_num), FormatIsFloat(port.format), port.volume,
 			    gain, params[i].gains);
 			controller_uses_bluetooth =
@@ -1073,7 +1075,7 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 
 	EXIT_IF(g_audio == nullptr);
 
-	auto id = g_audio->AudioOutOpen(type, len, freq, format);
+	auto id = g_audio->AudioOutOpen(type, len, freq, format, user_id);
 
 	if (!id.IsValid()) {
 		return AUDIO_OUT_ERROR_PORT_FULL;

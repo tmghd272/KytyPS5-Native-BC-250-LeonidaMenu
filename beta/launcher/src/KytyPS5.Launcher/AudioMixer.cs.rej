@@ -1,0 +1,51 @@
+--- beta/launcher/src/KytyPS5.Launcher/AudioMixer.cs
++++ beta/launcher/src/KytyPS5.Launcher/AudioMixer.cs
+@@ -109,7 +109,7 @@ internal sealed class AudioMixer : IDisposable
+     {
+         public PcmLoop Source = source;
+         public float Gain, Target, Step;
+-        public int Remaining;
++        public int Remaining, Delay;
+         public void Fade(float target, int frames) { Target = target; Remaining = frames; Step = (target - Gain) / Math.Max(1, frames); }
+     }
+     private sealed class Effect(float[] samples) { public float[] Samples = samples; public int Position; }
+@@ -127,16 +127,28 @@ internal sealed class AudioMixer : IDisposable
+         _masterStep = (target - _master) / Math.Max(1, _masterRemaining);
+         if (_masterRemaining == 0) _master = target;
+     }
+-    public void ChangeMusic(PcmLoop source)
++    public void ChangeMusic(PcmLoop source, bool sequential = false)
+     {
+         // A quick succession of choices remains bounded and never restarts an identical active track.
+         while (_music.Count >= 3) { _music[0].Source.Dispose(); _music.RemoveAt(0); }
+-        foreach (var voice in _music) voice.Fade(0, source.Seamless ? 4800 : 48000);
+-        var next = new MusicVoice(source);
++        var delay = 0;
++        if (sequential)
++        {
++            // Console behaviour: the old music fades out completely, and only then does the next one start. A track that never got to play is dropped.
++            for (var n = _music.Count - 1; n >= 0; n--) if (_music[n].Delay > 0) { _music[n].Source.Dispose(); _music.RemoveAt(n); }
++            foreach (var voice in _music)
++            {
++                if (voice.Target > 0) voice.Fade(0, FadeOutFrames);
++                delay = Math.Max(delay, voice.Remaining);
++            }
++        }
++        else foreach (var voice in _music) voice.Fade(0, source.Seamless ? 4800 : 48000);
++        var next = new MusicVoice(source) { Delay = delay };
+         if (source.Seamless) { next.Gain = 1; next.Target = 1; } // designed to start at once: no fade-in
+         else next.Fade(1, 48000);
+         _music.Add(next);
+     }
++    public const int FadeOutFrames = 24000; // 500 ms at 48 kHz
+     public void StopMusic(int milliseconds = 250) { foreach (var voice in _music) voice.Fade(0, milliseconds * 48); }
+     public void EffectSound(float[] sound)
+     {
+@@ -154,6 +166,7 @@ internal sealed class AudioMixer : IDisposable
+             for (var n = _music.Count - 1; n >= 0; n--)
+             {
+                 var voice = _music[n];
++                if (voice.Delay > 0) { voice.Delay--; continue; } // waits silently until the previous music has faded out
+                 if (voice.Remaining > 0) { voice.Gain += voice.Step; if (--voice.Remaining == 0) voice.Gain = voice.Target; }
+                 if (voice.Gain <= 0 && voice.Target <= 0) { voice.Source.Dispose(); _music.RemoveAt(n); continue; }
+                 voice.Source.ReadFrame(out var l, out var r);

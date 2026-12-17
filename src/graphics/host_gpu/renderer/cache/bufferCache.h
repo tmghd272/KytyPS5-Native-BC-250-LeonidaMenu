@@ -21,6 +21,11 @@
 
 namespace Libs::Graphics {
 
+// KYTY_PRESENT_DIRECT_DETILE=1 (off unless set; native primary mode only): native EOP flips read their display buffer
+// in place when the exported pieces are supported (PresentSource). With it on, imported native buffers also get
+// storage-buffer usage so the detile shader can read them.
+bool PresentDirectDetile();
+
 struct GraphicContext;
 class CommandScheduler;
 class TextureCache;
@@ -77,6 +82,10 @@ public:
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
+	// Copy natively rendered bytes into the GPU mirror using imported DMA-BUFs. No CPU fallback.
+	[[nodiscard]] Buffer* ObtainNativeImageSource(uint64_t vaddr, uint64_t size);
+	// Imported, ordered ranges covering exactly the guest bytes, or empty on failure.
+	[[nodiscard]] std::vector<vk::DescriptorBufferInfo> ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
@@ -98,10 +107,11 @@ public:
 	void               RunGarbageCollector();
 
 private:
-	// BC-250 native primary mode: a natively rendered image source copied on the GPU from the native
-	// path's exported buffers (dma-bufs, imported once each) into a mirror, instead of being read and
-	// uploaded by the CPU. nullptr when that is not possible.
-	Buffer* ObtainNativeImageSource(uint64_t vaddr, uint64_t size);
+	// The exported buffer behind `fd` as a VkBuffer, imported on first use and kept by inode (m_imported_dmabufs; the
+	// import holds a dup of the fd, so the dma-buf and its inode stay alive while kept); nullptr when it fails.
+	vk::Buffer ImportDmabuf(int fd, uint64_t bo_size);
+	// The staging ring for an upload of `size` bytes: the base ring, or a larger one made on demand.
+	StreamBuffer& StagingFor(uint64_t size, uint64_t alignment);
 	struct ImportedDmabuf {
 		vk::Buffer       buffer;
 		vk::DeviceMemory memory;
@@ -168,6 +178,7 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	StreamBuffer                                      m_device_buffer;
+	std::unique_ptr<StreamBuffer>                     m_large_staging_buffer;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;

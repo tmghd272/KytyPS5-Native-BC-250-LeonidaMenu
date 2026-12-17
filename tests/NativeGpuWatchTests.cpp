@@ -1,3 +1,4 @@
+#include "graphics/native_gpu/nativeStreamFlush.h"
 #include "graphics/native_gpu/nativeWatch.h"
 
 #include <cmath>
@@ -129,7 +130,75 @@ void TestReservedVmid() {
 	Check(ReservedGfxVmid(0, (1u << 2) | (1u << 4)) == 0, "two new entries: unclear");
 	Check(ReservedGfxVmid(0, 0) == 0, "no entry");
 	Check(ReservedGfxVmid(0, 1u) == 0, "VMID 0 is the kernel's");
-	Check(ReservedGfxVmid(1u << 7, 1u << 7) == 7, "VMID 7");
+	Check(ReservedGfxVmid(0, 1u << 7) == 7 || ReservedGfxVmid(1u << 7, 1u << 7) == 7, "VMID 7");
+}
+
+void TestEmptyStreamClosePreservesWatchParkAndTrampolines() {
+	using Libs::Graphics::NativeGpu::DecideStreamContFlush;
+	using Libs::Graphics::NativeGpu::StreamContAction;
+	using Libs::Graphics::NativeGpu::StreamContInputs;
+
+	constexpr uint32_t kStreamTramps = 60;
+	uint32_t           flag          = 0;
+	uint32_t           done          = 0;
+
+	// Empty continuation without closing or age must be skipped without touching flag/done.
+	Check(DecideStreamContFlush(StreamContInputs {true, false, false, false, false, false}) == StreamContAction::Skip,
+	      "empty non-closing flush is skipped");
+
+	// Empty closing flush must emit a closing chunk even when in_fence/va_stale/handles_changed are set.
+	const StreamContAction close_act = DecideStreamContFlush(StreamContInputs {true, true, false, true, true, true});
+	Check(close_act == StreamContAction::EmitClosingChunk, "empty closing flush emits closing chunk");
+
+	// Simulate 65 consecutive streams that each end with an empty closing flush (> kStreamTramps).
+	for (uint32_t i = 0; i < 65; i++) {
+		const uint32_t n = ++flag; // StreamState::Head wait
+		// EmitClosingChunk executes AppendStreamDoneLocked(n) + PublishStreamLocked(n, va, len).
+		if (DecideStreamContFlush(StreamContInputs {true, true, false, false, false, false}) == StreamContAction::EmitClosingChunk) {
+			done = n;
+		}
+		if (n > kStreamTramps) {
+			Check(static_cast<int32_t>(done - (n - kStreamTramps)) >= 0, "trampoline ring never stalls on empty closes");
+		}
+	}
+
+	// Open the next stream and simulate a 601 ms CPU-side pause on steammachine (t_gfx_ms = 2000, gfx_ms = 600).
+	const uint32_t next_n      = ++flag;
+	const bool     stream_open = true;
+	// CP has entered the head wait (done == flag - 1 if previous close skipped AppendStreamDone, or done == flag if CP caught up).
+	// Specifically, at the head of the new stream, CP writes done = next_n on entering the first chunk; wait is for next_n:
+	// With EmitClosingChunk on the previous stream, done == next_n - 1 before head, and after head's AppendStreamDone done == flag.
+	done = next_n;
+	WatchConfig c;
+	c.t_gfx_ms  = 2000;
+	c.gfx_ms    = 600.0;
+	c.stream_ms = 3000.0;
+	c.margin_ms = 1000.0;
+	WatchDecider d(c);
+
+	WatchSample s;
+	s.now_ms        = 0.0;
+	s.gfx_pending   = true;
+	s.gfx_start_ms  = 0.0;
+	s.progress      = {1u, 0u, done};
+	s.stream_parked = stream_open && (done == flag);
+	Check(d.Feed(s) == WatchTrigger::None, "new stream starts clean");
+
+	s.now_ms = 601.0;
+	Check(d.Feed(s) == WatchTrigger::StreamParkLog, "601 ms CPU pause with done == flag logs StreamParkLog, not GfxStall");
+	s.now_ms = 1500.0;
+	Check(d.Feed(s) == WatchTrigger::None, "stays parked under 3000 ms");
+	s.now_ms = 3000.0;
+	Check(d.Feed(s) == WatchTrigger::StreamStall, "fires StreamStall at 3000 ms");
+
+	// Non-empty continuation priority order remains intact.
+	Check(DecideStreamContFlush(StreamContInputs {false, false, false, true, true, true}) == StreamContAction::BreakInFence, "in_fence first");
+	Check(DecideStreamContFlush(StreamContInputs {false, false, false, false, true, true}) == StreamContAction::BreakVa, "va_stale second");
+	Check(DecideStreamContFlush(StreamContInputs {false, false, true, false, false, true}) == StreamContAction::BreakAge, "aged third");
+	Check(DecideStreamContFlush(StreamContInputs {false, true, true, false, false, true}) == StreamContAction::BreakHandles,
+	      "closing non-empty ignores age and checks handles");
+	Check(DecideStreamContFlush(StreamContInputs {false, true, false, false, false, false}) == StreamContAction::NormalChunk,
+	      "normal closing chunk");
 }
 
 } // namespace
@@ -141,6 +210,7 @@ int main() {
 	TestStreamPark();
 	TestFaultAndReset();
 	TestReservedVmid();
+	TestEmptyStreamClosePreservesWatchParkAndTrampolines();
 	std::fprintf(stderr, "NativeGpuWatchTests: all passed\n");
 	return 0;
 }

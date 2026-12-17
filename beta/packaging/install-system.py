@@ -14,6 +14,9 @@ p.add_argument('--uninstall-zswap-helper', action='store_true', help='Remove onl
 p.add_argument('--disable-zswap-shrinker', action='store_true', help='Opt in to the system-wide zswap shrinker setting; restored on uninstall')
 p.add_argument('--allow-session-swap', action='store_true', help='Allow swapping in the dedicated Gamescope session (default in Beta 13)')
 p.add_argument('--disable-session-swap', action='store_true', help='Opt in to MemorySwapMax=0 in the dedicated Gamescope session')
+p.add_argument('--adaptive-sync', action='store_true', help='Opt in to Gamescope --adaptive-sync (VRR) in Dedicated PS5 Gaming Mode (off by default to avoid VRR/LFC blanking on GUI input)')
+p.add_argument('--force-composition', action='store_true', help='Opt in to Gamescope --force-composition (disables DRM direct scanout) in Dedicated PS5 Gaming Mode')
+p.add_argument('--disable-layers', action='store_true', help='Opt in to Gamescope --disable-layers (disables libliftoff hardware planes) in Dedicated PS5 Gaming Mode')
 p.add_argument('--install-gaming-mode', action='store_true')
 p.add_argument('--uninstall-system', action='store_true')
 p.add_argument('--payload', type=Path)
@@ -124,6 +127,13 @@ def generated_files():
             elif f.name == 'dbus-session.conf': target = Path('/etc/ps5-minimal/dbus-session.conf')
             else: target = SYSTEM / 'session' / f.name
             add(target, text, 0o755 if target.parent == SYSTEM / 'session' else 0o644)
+        add('/etc/ps5-minimal/compositor.conf', (
+            '# KytyPS5 Dedicated PS5 Gaming Mode compositor options.\n'
+            '# Override per user in ~/.config/KytyPS5-Beta/gaming-mode.conf.\n'
+            f'PS5_MINIMAL_ADAPTIVE_SYNC={1 if a.adaptive_sync else 0}\n'
+            f'PS5_MINIMAL_FORCE_COMPOSITION={1 if a.force_composition else 0}\n'
+            f'PS5_MINIMAL_DISABLE_LAYERS={1 if a.disable_layers else 0}\n'
+        ))
         add(SYSTEM / 'launch-user', '#!/usr/bin/env bash\nexec ' + shlex.quote(str(launcher)) + ' "$@"\n', 0o755)
         rule = '''polkit.addRule(function(action, subject) {
     if (action.id === "org.freedesktop.policykit.exec" &&
@@ -145,7 +155,11 @@ def host_preflight():
         if not Path('/etc/pam.d/system-local-login').exists() and not Path('/etc/pam.d/system-auth').exists(): raise RuntimeError('No supported PAM login account policy found')
         help_text = subprocess.run(['/usr/bin/gamescope','--help'], capture_output=True, text=True, timeout=10)
         help_text = help_text.stdout + help_text.stderr
-        for flag in ('--backend', '--expose-wayland', '--xwayland-count', '--adaptive-sync'):
+        required_flags = ['--backend', '--expose-wayland', '--xwayland-count']
+        if a.adaptive_sync: required_flags.append('--adaptive-sync')
+        if a.force_composition: required_flags.append('--force-composition')
+        if a.disable_layers: required_flags.append('--disable-layers')
+        for flag in required_flags:
             if flag not in help_text: raise RuntimeError('Host Gamescope does not support '+flag)
 
 def main():

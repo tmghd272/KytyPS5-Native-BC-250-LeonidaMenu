@@ -3,6 +3,7 @@
 #include "diagnostics/criticalPath.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "loader/gtaPssr.h"
 
 #include <ctime>
 #include <algorithm>
@@ -101,6 +102,7 @@ constexpr uint32_t R_CONTEXT_STATE  = 0x1A; // Kyty's marker for Agc context-sta
 constexpr uint32_t R_DISPATCH_RESET = 0x09;
 constexpr uint32_t R_PUSH_MARKER    = 0x0B;
 constexpr uint32_t R_POP_MARKER     = 0x0C;
+constexpr uint32_t R_PSSR           = 0x1B; // libPsml's PSSR dispatch (graphics/guest_gpu/pssr.h)
 
 // kFlipPadMagic and kWaitFlipPadMagic (the padding NOPs of libSceAgc's SetFlip and WaitUntilSafeForRendering) are in
 // nativePm4.h.
@@ -215,6 +217,19 @@ static constexpr unsigned IndirectWords(uint32_t op) {
 uint32_t Pkt3(uint32_t op, uint32_t body_dw, bool compute) {
 	return (3u << 30u) | (((body_dw - 1u) & 0x3fffu) << 16u) | ((op & 0xffu) << 8u) |
 	       (compute ? (1u << 1u) : 0u);
+}
+
+// Inline bulk append of dwords (avoids out-of-line std::vector<uint32_t>::_M_range_insert).
+inline void AppendDwords(std::vector<uint32_t>& dst, const uint32_t* src, size_t count) {
+	if (count == 0) {
+		return;
+	}
+	const size_t at = dst.size();
+	if (at + count > dst.capacity()) {
+		dst.reserve(std::max(at + count, dst.capacity() * 2u));
+	}
+	dst.resize(at + count);
+	std::memcpy(dst.data() + at, src, count * sizeof(uint32_t));
 }
 
 void EmitSet(std::vector<uint32_t>& ib, uint32_t op, uint32_t offset, uint32_t value, bool compute) {
@@ -2246,7 +2261,10 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 				pieces->push_back({at, len, va});
 			}
 		}
-		out->insert(out->end(), in.begin() + static_cast<std::ptrdiff_t>(run), in.begin() + static_cast<std::ptrdiff_t>(to));
+		if (out->empty() && out->capacity() < in.size() + (in.size() >> 2u)) {
+			out->reserve(std::min<size_t>(kMaxDwords, std::max<size_t>(in.size() + (in.size() >> 2u), 4096u)));
+		}
+		AppendDwords(*out, in.data() + run, len);
 		run = to;
 		return true;
 	};
@@ -2267,7 +2285,9 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			return stop("packet past the end", dw);
 		}
 		const uint32_t op = (header >> 8u) & 0xffu;
-		conds.erase(std::remove_if(conds.begin(), conds.end(), [&](const CondRange& c) { return dw >= c.end; }), conds.end());
+		if (!conds.empty()) {
+			conds.erase(std::remove_if(conds.begin(), conds.end(), [&](const CondRange& c) { return dw >= c.end; }), conds.end());
+		}
 		if ((header >> 30u) == 3u && op == IT_COND_EXEC && len == 5) {
 			conds.push_back({out->size() + (dw - run) + 4u, dw + len + (in[dw + 4] & 0x3fffu)});
 		}
@@ -2292,7 +2312,7 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			// The CP takes the branch but does not come back from it (probe --danger condib), and the PS5's does
 			// the same (its PFP COND_INDIRECT_BUFFER path is the stock one, microcode): inlining it as a call is
 			// the translator's choice, which KYTY_NATIVE_GPU_LOG_BRANCHES=1 logs for each branch (LogBranch). A
-			// branch on memory still refuses the buffer.
+			// branch on memory still refuses the buffer. One that ends its buffer is followed as a jump (below).
 			const bool always_branch = len == 14 && ((in[dw + 1] >> 8u) & 0x7u) == 0u && (in[dw + 1] & 0x3u) != 0u;
 			if (len != 4 && !always_branch) {
 				return stop("INDIRECT_BUFFER of another form", dw);
@@ -2326,7 +2346,21 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 			if (target == nullptr || out->size() + size > kMaxDwords) {
 				return stop("IB target null or too large", dw);
 			}
-			if (chain) {
+			// An always-taken branch with nothing after it in its buffer is a jump, as on the PS5, whose CP does not come
+			// back from a branch: followed like a chain (the target replaces the buffer, nothing nests). A title that
+			// links its buffers end to end with such branches was refused as "calls nested too deep" at the 17th, and
+			// the frame, sent without that branch, never finished on the GPU (SAROS, opening its upgrade screen: a gfx
+			// stall every time). Type 2 fillers after the branch count as nothing; inside a COND_EXEC it stays a call.
+			bool jump = always_branch && conds.empty();
+			for (size_t at = dw + len; jump && at < in.size(); at++) {
+				jump = (in[at] >> 30u) == 2u;
+			}
+			if (jump) {
+				if (std::FILE* f = BranchLog(); f != nullptr) {
+					LogBranch(f, in, dw, len, target, size, depth);
+				}
+			}
+			if (chain || jump) {
 				if (++hops > 65536u) {
 					return stop("chain too long", dw);
 				}
@@ -3569,7 +3603,149 @@ LodStatsHandoff& LodStatsReports() {
 	return handoff;
 }
 
+namespace {
+std::atomic<int> g_translate_fast_override {-1}; // Pm4Translator::OverrideTranslateFastDefault
+} // namespace
+
+bool Pm4Translator::LabelAheadDefault() {
+	const char* v = std::getenv("KYTY_NATIVE_GPU_LABEL_AHEAD");
+	return v && std::strcmp(v, "1") == 0;
+}
+
+// Adapted from cde861cd7. Stop at any possible producer, control flow, flip,
+// diagnostic marker or other wait. Prediction only affects direct run grouping.
+// The normal oracle and wait translator still decide the actual cache actions.
+static bool WaitedAhead(std::span<const uint32_t> dcb, size_t i, const LabelWrite& write) {
+	for (unsigned packet = 0; packet < 16 && i < dcb.size(); ++packet) {
+		const uint32_t h = dcb[i], n = PacketSizeDw(h);
+		if ((h >> 30u) != 3 || (h & 1u) || !n || n > dcb.size() - i) return false;
+		const auto* b = dcb.data() + i + 1;
+		switch ((h >> 8u) & 255u) {
+			case IT_WAIT_REG_MEM:
+			case IT_WAIT_REG_MEM_64: {
+				const bool wide = ((h >> 8u) & 255u) == IT_WAIT_REG_MEM_64;
+				if (n != (wide ? 9u : 7u) || !(b[0] & 0x10u) || (wide && WaitFlipPadFollows(dcb, i + n))) return false;
+				const uint64_t addr = (uint64_t(b[2] & 0x3ffffu) << 32u) | (b[1] & (wide ? ~7u : ~3u));
+				const uint64_t ref = wide ? b[3] | (uint64_t(b[4]) << 32u) : b[3];
+				const uint64_t mask = wide ? b[5] | (uint64_t(b[6]) << 32u) : b[4];
+				const WaitCond wait {addr, ref, mask, b[0] & 7u, wide, false};
+				uint64_t value = 0;
+				return addr && wait.ReadsMemory() && write.Covers(addr, wide, &value, mask) == 1 && wait.Met(value);
+			}
+			case IT_NOP:
+				if (((h >> 2u) & 63u) != R_ZERO || (n > 1 && IsFlipMarker(b[0]))) return false;
+				break;
+			case IT_SET_SH_REG:
+			case IT_SET_CONTEXT_REG: break;
+			default: return false;
+		}
+		i += n;
+	}
+	return false;
+}
+
+bool Pm4Translator::TranslateFastDefault() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_TRANSLATE_FAST");
+		return v != nullptr && v[0] == '1';
+	}();
+	const int forced = g_translate_fast_override.load(std::memory_order_relaxed);
+	return forced >= 0 ? forced != 0 : on;
+}
+
+void Pm4Translator::OverrideTranslateFastDefault(int on) {
+	g_translate_fast_override.store(on, std::memory_order_relaxed);
+}
+
+uint64_t Pm4Translator::StateDigest() const {
+	uint64_t h   = 0xcbf29ce484222325ull;
+	auto     add = [&](const void* p, size_t bytes) {
+		const auto* b = static_cast<const uint8_t*>(p);
+		for (size_t i = 0; i < bytes; i++) {
+			h = (h ^ b[i]) * 0x100000001b3ull;
+		}
+	};
+	auto value = [&](uint64_t v) { add(&v, sizeof(v)); };
+	auto regs  = [&](const RegFile& f) {
+		value(f.size());
+		for (const auto& [off, v]: f) {
+			value((static_cast<uint64_t>(off) << 32u) | v);
+		}
+	};
+	auto bits = [&](const std::bitset<RegFile::kDense>& b) {
+		for (uint32_t i = 0; i < RegFile::kDense; i += 64) {
+			uint64_t w = 0;
+			for (uint32_t j = 0; j < 64; j++) {
+				w |= (b[i + j] ? 1ull : 0ull) << j;
+			}
+			value(w);
+		}
+	};
+	regs(m_cx);
+	regs(m_cx_defaults);
+	regs(m_saved_cx);
+	regs(m_sh);
+	regs(m_uc);
+	value(m_cx_pushed ? 1u : 0u);
+	value(m_push_cond);
+	value(m_active_compute_queue.has_value() ? 1ull + *m_active_compute_queue : 0u);
+	for (const auto& [queue, f]: m_compute_shadows) {
+		value(queue);
+		regs(f);
+	}
+	value(m_cp.num_instances);
+	value(m_cp.index_base);
+	value(m_cp.index_size);
+	value(m_cp.index_set ? 1u : 0u);
+	value(m_cp.draw_base);
+	value(m_cp.dispatch_base);
+	value(m_cp.dispatch_set ? 1u : 0u);
+	add(m_writer_cx.data(), m_writer_cx.size());
+	add(m_writer_sh.data(), m_writer_sh.size());
+	add(m_writer_uc.data(), m_writer_uc.size());
+	add(m_saved_writer_cx.data(), m_saved_writer_cx.size());
+	bits(m_cp_valid_cx);
+	bits(m_saved_valid_cx);
+	value(m_display_dcc_off);
+	value(m_display_dcc_gpu);
+	value(m_saved_display_dcc_gpu);
+	add(m_display_dcc_info.data(), m_display_dcc_info.size() * sizeof(uint32_t));
+	for (uint32_t op: m_dropped_seen) {
+		value(op);
+	}
+	value(m_fence_seq);
+	value(m_time_spans);
+	value(m_time_waits);
+	value(m_time_wait_info.size());
+	for (const auto& w: m_time_wait_info) {
+		value(w.addr);
+		value(w.ref);
+		value(w.draws);
+	}
+	for (const auto& sp: m_time_span_info) {
+		value(sp.waits_from);
+		value(sp.waits_to);
+	}
+	value(m_source.size());
+	value(m_inject_wait_va);
+	value(m_inject_shader_va);
+	value(m_cp_shadow_force_load ? 1u : 0u);
+	value(m_lod_tables.size());
+	value(m_lod_stages.size());
+	// The compact-reference bits as the call left them (what the next one clears). Not m_bucket_lo and m_bucket_hi: after
+	// a refused call KYTY_NATIVE_GPU_TRANSLATE_FAST leaves them over every word instead of the words set, which the
+	// next call's clear reads alone.
+	add(m_bucket_bits.data(), m_bucket_bits.size() * sizeof(uint64_t));
+	return h;
+}
+
 Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
+	return m_fast ? TranslateImpl<true>(dcb) : TranslateImpl<false>(dcb);
+}
+
+template <bool kFast>
+Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
+	constexpr bool fast = kFast; // KYTY_NATIVE_GPU_TRANSLATE_FAST (TranslateFastDefault, SetTranslateFast)
 	if (CondLogOn()) {
 		CondLogSample();
 	}
@@ -3598,7 +3774,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		       (m_depth_mode != DepthDebugMode::NoHtile || (!contains(base, count, kDbZInfo) && !contains(base, count, kDbStencilInfo)));
 	};
 	auto sh_identity = [&](uint32_t base, uint32_t count) {
-		return (m_cu_clamp[0] == 0 || !contains(base, count, 0x216u)) &&
+		return (m_gs_cu_mask == 0 || !contains(base, count, kShRsrc3Gs)) &&
+		       (m_cu_clamp[0] == 0 || !contains(base, count, 0x216u)) &&
 		       (m_cu_clamp[1] == 0 || !contains(base, count, 0x217u)) &&
 		       (m_cu_clamp[2] == 0 || !contains(base, count, 0x219u)) &&
 		       (m_cu_clamp[3] == 0 || !contains(base, count, 0x21au));
@@ -3650,15 +3827,20 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 
 	// A scratch copy of the shadow so a refusal mid-DCB does not leave it half-updated.
 	// (Unknown packets are collected in r.unknown_ops and refuse the DCB once the walk is done.)
-	auto cx        = m_cx;
-	auto saved_cx  = m_saved_cx;
-	bool cx_pushed = m_cx_pushed;
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST: the scratch copies are the translator's own working files, synced from the
+	// committed ones block by block (a refused call's changes are undone by the next sync), instead of four full copies
+	// in and out of every call.
+	// Off: the copies below are locals, as before.
+	using RegCopy       = std::conditional_t<fast, TrackedRegFile&, RegFile>;
+	RegCopy cx          = fast ? m_tx_cx.SyncFrom(m_cx) : m_cx;
+	RegCopy saved_cx    = fast ? m_tx_saved_cx.SyncFrom(m_saved_cx) : m_saved_cx;
+	bool    cx_pushed   = m_cx_pushed;
 	// A push left open by a title's COND_EXEC range (cond_settle_regs): its flag, else 0. Where the CP ran that range
 	// the context is pushed (cx_pushed, saved_cx), where it skipped it it is not.
 	uint64_t push_cond = m_push_cond;
-	auto sh = m_sh;
-	auto uc = m_uc;
-	auto cp = m_cp;
+	RegCopy sh = fast ? m_tx_sh.SyncFrom(m_sh) : m_sh;
+	RegCopy uc = fast ? m_tx_uc.SyncFrom(m_uc) : m_uc;
+	auto    cp = m_cp;
 	// CP shadowing (SetCpShadow): the preambles turn it on and LOAD from S. Who last wrote each register since
 	// S was seeded is kept for CompareCpShadow, committed with the copy (nothing is tracked with it off).
 	const bool cp_shadow = CpShadow() != CpShadowMode::Off;
@@ -3669,19 +3851,35 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	auto       vcx       = m_cp_valid_cx; // context registers S has a value for
 	auto       saved_vcx = m_saved_valid_cx; // and had at the GPU push
 	// After a shadow preamble (CLEAR_STATE, then LOADs of the keys) S holds the GPU's value only for the keys.
-	if (cp_shadow) {
+	// S's valid bits are the copy's dense keys (here and after a segment's shadow preamble).
+	auto valid_from_keys = [&]() {
 		vcx.reset();
-		for (const auto& [off, value]: cx) {
-			if (off < RegFile::kDense) {
-				vcx.set(off);
+		if constexpr (fast) {
+			for (uint32_t w = 0; w < RegFile::kDense / 64; w++) { // from the presence bits instead of a walk over the values
+				for (uint64_t bits = cx.PresentBits(w); bits != 0; bits &= bits - 1) {
+					vcx[w * 64 + static_cast<uint32_t>(std::countr_zero(bits))] = true;
+				}
+			}
+		} else {
+			for (const auto& [off, value]: cx) {
+				if (off < RegFile::kDense) {
+					vcx.set(off);
+				}
 			}
 		}
+	};
+	if (cp_shadow) {
+		valid_from_keys();
 	}
 	uint8_t    dcc_done  = 0; // MRT slots the GPU's display-DCC fix did since their registers changed or a preamble ran
 	// What a context register's writer also changes (out of line: the SH and UCONFIG writes, most of them, only
 	// store the kind).
 	auto       cx_written = [this, &vcx, &dcc_done](uint32_t off, RegWriter kind) {
-        vcx.set(off);
+        if constexpr (fast) {
+            vcx[off] = true; // off < kDense: set() without its range check, which stayed a call
+        } else {
+            vcx.set(off);
+        }
         const uint8_t flags = kCxFlags[off];
         if ((flags & kCxDccFix) != 0) {
             dcc_done &= static_cast<uint8_t>(~DccFixSlots(off));
@@ -3843,10 +4041,44 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		const uint64_t ext = bucket - (kExtBase >> kBucketShift);
 		return bucket >= (kExtBase >> kBucketShift) && ext < kExtBuckets ? kLowBuckets + ext : ~0ull;
 	};
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST: m_bucket_lo and m_bucket_hi, which add_buckets' word path leaves alone. A call that
+	// gets to the end takes them from the words (the paths that still move them are kept in); any other way out leaves
+	// them over every word, so the next call clears all a refused one set. Only the clear and the scan read them.
+	struct BucketBounds {
+		Pm4Translator* t;
+		bool           open;
+		~BucketBounds() {
+			if (open) {
+				t->m_bucket_lo = 0;
+				t->m_bucket_hi = t->m_bucket_bits.size();
+			}
+		}
+	} bucket_bounds {this, fast && m_compact_refs};
 	// Compact refs: the buckets of [addr, addr + size) (size 0: one byte).
 	auto add_buckets = [&](uint64_t addr, uint64_t size) {
 		const uint64_t first = addr >> kBucketShift;
 		const uint64_t last  = (addr + (size != 0 ? size : 1) - 1) >> kBucketShift;
+		if (fast && first <= last && last < kLowBuckets) {
+			// KYTY_NATIVE_GPU_TRANSLATE_FAST: the same bits as the loop below, a word at a time (a reference spans one to
+			// three buckets, which the loop set with a read-modify-write of the same word each). Every word in the range
+			// gets a bit, so the bounds the min and max would give are the lowest and highest word with one: taken once
+			// at the end (bucket_bounds) instead of per call.
+			const uint64_t fw   = first / 64;
+			const uint64_t lw   = last / 64;
+			const uint64_t head = ~0ull << (first % 64);
+			const uint64_t tail = ~0ull >> (63 - last % 64);
+			uint64_t*      bits = m_bucket_bits.data();
+			if (fw == lw) {
+				bits[fw] |= head & tail;
+			} else {
+				bits[fw] |= head;
+				for (uint64_t w = fw + 1; w < lw; w++) {
+					bits[w] = ~0ull;
+				}
+				bits[lw] |= tail;
+			}
+			return; // m_bucket_lo and m_bucket_hi: bucket_bounds
+		}
 		if (last < kLowBuckets) { // the low window, where nearly every reference is: its buckets are the bit indices
 			for (uint64_t b = first; b <= last; b++) {
 				m_bucket_bits[b / 64] |= 1ull << (b % 64);
@@ -4134,6 +4366,34 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 		if (m_find_hi > m_find_lo) {
 			find_refs();
+		}
+		if (fast && all_sh_dirty && m_collect_refs) {
+			// The first state collection of the call takes every user-data register the copy holds. Nothing is seen yet
+			// in this call, so the walks below would mark each of them dirty, record it as seen with its value and take
+			// its references (the pair with an upper neighbour the copy holds; a lower neighbour is always dirty too):
+			// the same, straight from the presence bits, with the registers written before it cleaned up as the walks
+			// would leave them.
+			auto ud_held = [&](uint32_t off) {
+				return off < RegFile::kDense && ((sh.PresentBits(off / 64) & kShUserDataBits[off / 64]) >> (off % 64) & 1u) != 0;
+			};
+			for (uint32_t w = 0; w < RegFile::kDense / 64; w++) {
+				const uint64_t held = sh.PresentBits(w) & kShUserDataBits[w];
+				ud_seen[w] |= held;
+				for (uint64_t bits = held; bits != 0; bits &= bits - 1) {
+					const uint32_t off   = w * 64 + static_cast<uint32_t>(std::countr_zero(bits));
+					const uint32_t value = *sh.Find(off);
+					ud_seen_value[off]   = value;
+					add_ud_ref(static_cast<uint64_t>(value) << 8u, m_guess_span, false);
+					if (ud_held(off + 1)) {
+						add_pair(value, *sh.Find(off + 1));
+					}
+				}
+			}
+			for (uint32_t off: dirty_sh) {
+				dirty_sh_bits[off / 64] &= ~(1ull << (off % 64));
+			}
+			dirty_sh.clear();
+			all_sh_dirty = false;
 		}
 		if (all_sh_dirty) {
 			for (uint32_t w = 0; m_collect_refs && w < RegFile::kDense / 64; w++) { // mark_sh takes only dense user data
@@ -4487,11 +4747,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	// Color targets in a video-out buffer are drawn without DCC (AddDisplayRange). The shadow holds
 	// the value sent, so preambles agree; a slot that moves elsewhere gets the guest's value back.
 	// SetDisplayCopies: this translation's view of the video-out buffers presented from plain copies.
-	std::array<DisplayCopy, 32> display_copy_list;
+	// The list is m_display_copy_buf, reset to defaults before the callback fills it (as a fresh local array was).
+	std::array<DisplayCopy, 32>& display_copy_list = m_display_copy_buf;
+	const bool                   display_listed    = m_display_copy_shader != 0 && m_display_copies_fn != nullptr;
+	if (display_listed) {
+		display_copy_list.fill(DisplayCopy {});
+	}
 	const std::span<DisplayCopy> display_copies(
-	    display_copy_list.data(), m_display_copy_shader != 0 && m_display_copies_fn != nullptr
-	                                  ? m_display_copies_fn(display_copy_list.data(), display_copy_list.size())
-	                                  : 0);
+	    display_copy_list.data(), display_listed ? m_display_copies_fn(display_copy_list.data(), display_copy_list.size()) : 0);
 	auto fix_display_dcc = [&]() {
 		// SetDisplayCopies: how the title draws a copied buffer with DCC. The copy's pass reads the buffer the same way:
 		// the metadata at CB_COLORn_DCC_BASE, block sizes of DCC_CONTROL, pipe alignment of ATTRIB3.
@@ -4503,11 +4766,13 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			}
 			const uint64_t addr = (static_cast<uint64_t>(reg(cx, kCbColor0Base + step)) << 8u) |
 			                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt + i) & 0xffu) << 40u);
-			const auto copy = std::find_if(display_copies.begin(), display_copies.end(),
-			                               [&](const DisplayCopy& c) { return c.source == addr && c.meta_size != 0; });
+			// A title can register one buffer under several flip labels (Ghost of Yotei: three times), each a copy of its
+			// own; every copy of the buffer is checked, since a copy registered again (another format) starts without
+			// DCC state while the others still hold it.
+			const auto is_copy = [&](const DisplayCopy& c) { return c.source == addr && c.meta_size != 0; };
 			const uint64_t dcc = (static_cast<uint64_t>(reg(cx, kCbColor0DccBase + step)) << 8u) |
 			                     (static_cast<uint64_t>(reg(cx, kCbColor0DccExt + i) & 0xffu) << 40u);
-			if (addr == 0 || dcc == 0 || copy == display_copies.end()) {
+			if (addr == 0 || dcc == 0 || std::none_of(display_copies.begin(), display_copies.end(), is_copy)) {
 				continue;
 			}
 			const uint32_t attrib3 = reg(cx, kCbColor0Attrib3 + i);
@@ -4521,10 +4786,16 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			const uint32_t dcc6 = (((control >> 2u) & 3u) << 15u) | (((control >> 5u) & 3u) << 17u) | (((attrib3 >> 30u) & 1u) << 19u) |
 			                      (1u << 21u) | (alpha_msb ? 1u << 22u : 0u) | (static_cast<uint32_t>((dcc >> 8u) & 0xffu) << 24u);
 			const uint32_t dcc7 = static_cast<uint32_t>(dcc >> 16u);
-			if (copy->dcc != dcc || copy->dcc6 != dcc6 || copy->dcc7 != dcc7) {
-				copy->dcc  = dcc;
-				copy->dcc6 = dcc6;
-				copy->dcc7 = dcc7;
+			bool learned = false;
+			for (auto& copy: display_copies) {
+				if (is_copy(copy) && (copy.dcc != dcc || copy.dcc6 != dcc6 || copy.dcc7 != dcc7)) {
+					copy.dcc  = dcc;
+					copy.dcc6 = dcc6;
+					copy.dcc7 = dcc7;
+					learned   = true;
+				}
+			}
+			if (learned) {
 				if (m_display_dcc_fn != nullptr) {
 					m_display_dcc_fn(addr, dcc, dcc6, dcc7);
 				}
@@ -4763,36 +5034,6 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			stats.pfp_syncs_emitted++;
 		}
 	};
-#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
-	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
-	hudless_hook = [&]() {
-		if (!NativeUpscaler::FgHudlessWanted()) {
-			return;
-		}
-		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
-		uint32_t       ud[16] {};
-		uint32_t       have = 0;
-		for (uint32_t i = 0; i < 16; i++) {
-			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
-				ud[i] = *v;
-				have |= 1u << i;
-			}
-		}
-		std::vector<uint32_t> ins;
-		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins)) {
-			return;
-		}
-		body.insert(body.end(), ins.begin(), ins.end());
-		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
-		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
-		emit_barrier_raw(true);
-		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
-			const uint32_t* v = sh.Find(off);
-			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
-		}
-	};
-#endif
 	// The barrier as a whole between the wrap's two packets; the ME's wait on our fence gets its PFP_SYNC_ME before
 	// the "on" whatever the guest's engine was (a barrier has drained the pipe already, so it costs little).
 	auto emit_barrier = [&](bool pfp) {
@@ -4847,6 +5088,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		uint32_t strip    = 0;
 	};
 	std::vector<LabelRelease> label_releases;
+	struct Prediction { uint32_t dw; size_t event; };
+	std::vector<Prediction> predicted;
 	// The label's note_write follows, as local_writes' next entry.
 	auto emit_label = [&](uint64_t addr, uint32_t value, uint32_t guest_event) {
 		const uint32_t event = LabelEventCntl(guest_event);
@@ -4999,12 +5242,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		s.held  = true;
 		s.cp_shadow_head = cp_shadow;
 		if (cp_shadow) { // its preamble: S holds the GPU's value for the keys at the cut only
-			vcx.reset();
-			for (const auto& [off, value]: cx) {
-				if (off < RegFile::kDense) {
-					vcx.set(off);
-				}
-			}
+			valid_from_keys();
 			dcc_done = 0;
 		}
 		s.wait  = w;
@@ -5013,7 +5251,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// (EmitNativeWait), so what it reads, 4 or 8 bytes, has to be resident. Built aside: a form that fails
 		// halfway leaves nothing behind.
 		std::vector<uint32_t> native;
-		const bool            has_native = label_gpu(w.addr, w.wide ? 8u : 4u) && EmitNativeWait(native, w, m_compute_ring);
+		const bool            has_native = w.ReadsMemory() && label_gpu(w.addr, w.wide ? 8u : 4u) &&
+		                                   EmitNativeWait(native, w, m_compute_ring);
 		// SetCpShadowWaitOff: the wrap's "off" before the barrier and its "on" after the guard, so neither patch range
 		// (barrier_dw/len, wait_dw/len) holds them: whichever of the two LabelPipeline NOPs, the pair stays.
 		const bool wrap = wait_wrap && (m_fence_va != 0 || has_native);
@@ -5268,9 +5507,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		size_t   seg_writes    = 0; // segs.back().writes when it began
 		uint32_t fence_seq     = 0;
 		size_t   guards        = 0; // body_guards when it began (a compute ring's exit guards), the one before it included
-		// The registers when it began (register writes inside the range), with their writers and the push state.
-		RegFile                             cx, sh, uc;
-		std::array<uint8_t, RegFile::kDense> wcx {}, wsh {}, wuc {};
+		// The registers when it began (register writes inside the range), with their writers (m_cond_snap: written when
+		// a range begins, read only while it is active), and the push state.
+		CondSnapshot&                       regs;
 		bool                                pushed = false;
 		uint64_t                            push_cond = 0;     // push_cond when it began
 		bool                                lockstep  = false; // run exactly where the range that left that push open ran
@@ -5279,7 +5518,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		uint64_t                            addr   = 0; // its flag (KYTY_NATIVE_GPU_COND_LOG)
 		uint32_t                            count  = 0; // EXEC_COUNT as written
 		int                                 settled = 0; // registers only the GPU knows after it
-	} cond;
+	} cond {.regs = m_cond_snap};
 	// False when something left the GPU's stream inside the range (see above). A wake that comes anyway is harmless, also
 	// as a tracker store inside the range (the points a GPU wait there flushes first): the tracker passes a point once
 	// its sequence or a later one is written (Reached), so a store the CP skips with the range is done at the next one.
@@ -5390,9 +5629,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
                 }
             }
 		};
-		settle(cx, cond.cx, wcx, cond.wcx);
-		settle(sh, cond.sh, wsh, cond.wsh);
-		settle(uc, cond.uc, wuc, cond.wuc);
+		settle(cx, cond.regs.cx, wcx, cond.regs.wcx);
+		settle(sh, cond.regs.sh, wsh, cond.regs.wsh);
+		settle(uc, cond.regs.uc, wuc, cond.regs.wuc);
 		if (!ok) {
 			cond.why = kCondRegister;
 		}
@@ -5619,27 +5858,29 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			ref |= static_cast<uint64_t>(bptr[4]) << 32u;
 			mask |= static_cast<uint64_t>(bptr[6]) << 32u;
 		}
-		bool     met   = false;
+		const bool pfp = (bptr[0] & (1u << 8u)) != 0;
+		const WaitCond w {addr, ref, mask, bptr[0] & 0x7u, wide, pfp};
+		const bool reads_memory = w.ReadsMemory();
+		bool     met   = !reads_memory && w.Met(0);
 		uint64_t value = 0;
-		if (addr != 0) {
+		if (reads_memory && addr != 0) {
 			value = wide ? *reinterpret_cast<const volatile uint64_t*>(addr)
 			             : *reinterpret_cast<const volatile uint32_t*>(addr);
-			met   = WaitConditionMet(bptr[0] & 0x7u, value & mask, ref);
+			met   = w.Met(value);
 		}
 		stats.waits_dropped++;
 		if (!met) {
 			stats.waits_unmet++;
-			r.unmet_waits.push_back({addr, ref, value, bptr[0] & 0x7u, at, stats.draws, stats.dispatches});
+			// A constant mismatch has no memory producer for the legacy deferred ACB queue to poll.
+			r.unmet_waits.push_back({reads_memory ? addr : 0, ref, value, w.function, at, stats.draws, stats.dispatches});
 		}
-		const bool pfp = (bptr[0] & (1u << 8u)) != 0;
 		if (labels) {
 			// The latest label write of this buffer decides; otherwise the backend does, from what is
 			// ahead in the ring and from guest memory.
-			WaitCond w {addr, ref, mask, bptr[0] & 0x7u, wide, pfp};
-			LabelOracle::Plan plan    = LabelOracle::Plan::Split;
+			LabelOracle::Plan plan    = !reads_memory && met ? LabelOracle::Plan::Met : LabelOracle::Plan::Split;
 			bool              decided = false;
 			size_t            decider = 0; // the local write that decides the wait
-			for (auto it = local_writes.rbegin(); it != local_writes.rend() && !decided; ++it) {
+			for (auto it = local_writes.rbegin(); reads_memory && it != local_writes.rend() && !decided; ++it) {
 				uint64_t  v = 0;
 				const int c = it->Covers(addr, wide, &v, mask);
 				if (c != 0) {
@@ -5649,8 +5890,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 			}
 			const bool own_label = decided && plan == LabelOracle::Plan::Native;
-			if (!decided) {
+			if (!decided && (reads_memory || w.function == 0)) {
 				plan = m_labels->PlanWait(w);
+			}
+			if (!reads_memory && plan == LabelOracle::Plan::Native) {
+				plan = met ? LabelOracle::Plan::Met : LabelOracle::Plan::Split;
+			}
+			// Opt-in: preserve a title memory wait within COND_EXEC on the GPU.
+			// Never turn a constant comparison into a GPU wait.
+			if (m_cond_waits_native && reads_memory && cond.active && plan == LabelOracle::Plan::Split && m_native_waits &&
+			    label_gpu(addr, wide ? 8u : 4u)) {
+				plan = LabelOracle::Plan::Native;
+				NoteOnce(120, "guest WAIT_REG_MEM inside COND_EXEC kept on the GPU (opt-in)");
 			}
 			if (plan == LabelOracle::Plan::Native && !m_native_waits) {
 				plan = LabelOracle::Plan::Met;
@@ -5673,7 +5924,6 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			std::vector<uint32_t> wait_pk;
 			if (as_written) {
 				wait_pk.assign(pk.begin(), pk.end());
-static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static int wait_ge_logged = 0; if (wait_ge_env != nullptr && wait_ge_env[0] == 49 && !m_compute_ring && !wide && w.function == 3u && w.mask == 0xffffffffull && w.ref >= 0x100ull && wait_pk.size() >= 6u && (wait_pk[1] & 7u) == 3u) { wait_pk[1] = (wait_pk[1] & ~7u) | 5u; if (wait_ge_logged < 5) { ++wait_ge_logged; std::fprintf(stderr, "native wait-ge: gfx wait on 0x%llx ref 0x%llx runs as greater-or-equal (%d of 5 logged)%c", (unsigned long long)w.addr, (unsigned long long)w.ref, wait_ge_logged, 10); } }
 				if (m_compute_ring && !MecPlainOp(op)) {
 					wait_pk[0] |= 2u; // KYTY_NATIVE_GPU_ACB_PLAIN without the wait's opcode: the compute shader-type bit
 				}
@@ -5763,11 +6013,56 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 		return std::nullopt;
 	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
+	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
+	hudless_hook = [&]() {
+		if (!labels || cond.active || !NativeUpscaler::FgHudlessWanted()) {
+			return;
+		}
+		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
+		uint32_t       ud[16] {};
+		uint32_t       have = 0;
+		for (uint32_t i = 0; i < 16; i++) {
+			if (const uint32_t* v = sh.Find(0x00Cu + i); v != nullptr) { // SPI_SHADER_USER_DATA_PS_*
+				ud[i] = *v;
+				have |= 1u << i;
+			}
+		}
+		std::vector<uint32_t> ins;
+		uint64_t writer = 0;
+		if (!NativeUpscaler::FgHudlessDraw(ps, ud, have, ins, writer)) {
+			return;
+		}
+		body.insert(body.end(), ins.begin(), ins.end());
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
+		emit_barrier_raw(true);
+		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+			const uint32_t* v = sh.Find(off);
+			EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+		}
+		if (writer) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::PssrHudless;
+			p.addr = writer;
+			tracker_point(std::move(p));
+			flush_points();
+		}
+	};
+	auto finish_import = [&](uint64_t token) {
+		TrackerPoint p;
+		p.kind = TrackerPoint::Kind::HlxUse;
+		p.addr = token;
+		tracker_point(std::move(p));
+		flush_points();
+	};
 	auto emit_upscaler_boundary = [&](const NativeUpscaler::Boundary& upscaler) {
 		// Drain the accumulate waves and make every producer's writes visible to the pack's image loads.
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
 		emit_barrier_raw(true);
+		const uint64_t trace = upscaler.dispatch_id && upscaler.gate ? NativeUpscaler::StallStampAddr(upscaler.id, 2) : 0;
+		if (trace) EmitTimestampRelease(body, trace, m_compute_ring);
 		body.insert(body.end(), upscaler.before.begin(), upscaler.before.end());
 		body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 		body.push_back((4u << 8u) | 7u);
@@ -5780,8 +6075,25 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 			TrackerPoint p;
 			p.kind = TrackerPoint::Kind::UpscalerBoundary;
 			p.addr = upscaler.id;
+			// A gated PSSR pack is immediately followed by close_segment's
+			// identical tracker store. Share its sequence with End only when
+			// nothing (including a DMA idle packet) can intervene. Keep the
+			// full pack barrier above and the independent output EOP below.
+			static const bool merge_pssr = [] {
+				const char* v = std::getenv("KYTY_PSSR_MERGE_EOP");
+				return v && std::strcmp(v, "1") == 0;
+			}();
+			const bool share_end = merge_pssr && upscaler.dispatch_id && upscaler.gate &&
+			                       upscaler.retire_id == upscaler.id && !m_compute_ring &&
+			                       !cp_dma_busy && !irq_pending && queued_points.empty();
 			tracker_point(std::move(p));
-			flush_points();
+			if (!share_end) {
+				flush_points();
+			} else {
+				static std::atomic<bool> noted {false};
+				if (!noted.exchange(true)) std::fprintf(stderr, "[native PSSR] shared pack and segment EOP id=%llu\n",
+				                                        static_cast<unsigned long long>(upscaler.id));
+			}
 		}
 		// Host memory, never GPU-visible: the rest of the frame stays on the CPU and the ring stays free.
 		// (No gate: frame generation's guide copies alone, which only need the EOP above.)
@@ -5796,6 +6108,22 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
 			body.push_back((4u << 8u) | 7u);
 			emit_barrier_raw(true);
+		}
+		if (trace) EmitTimestampRelease(body, trace + 8, m_compute_ring);
+		if (!upscaler.inspect.empty()) {
+			body.insert(body.end(), upscaler.inspect.begin(), upscaler.inspect.end());
+			body.push_back(Pkt3(IT_EVENT_WRITE, 1, m_compute_ring));
+			body.push_back((4u << 8u) | 7u);
+			emit_barrier_raw(true);
+		}
+		// A composite still has a sampling draw after this boundary.
+		if (upscaler.use && !upscaler.success_flag) finish_import(upscaler.use);
+		if (upscaler.retire_id) {
+			TrackerPoint p;
+			p.kind = TrackerPoint::Kind::UpscalerOutput;
+			p.addr = upscaler.retire_id;
+			tracker_point(std::move(p));
+			flush_points();
 		}
 		// The title's own values for every SH register the inserted dispatches wrote.
 		for (const uint32_t off: NativeUpscaler::kTouchedSh) {
@@ -6232,10 +6560,17 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 						if (whole) {
 							const size_t   ev    = body.size() - size + 1u;
 							const uint32_t event = body[ev] | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
-							body[ev]             = event;
 							if (const uint32_t strip = StrippableWriteBack(bptr[0], event); strip != 0u) {
+								if (m_label_ahead && direct && m_native_waits && !cond.active && !(header & 1u) &&
+								    (event & ~strip) == bptr[0] && ev == body_before + 1 &&
+								    std::memcmp(body.data() + body_before, dcb.data() + dw, size * 4u) == 0 &&
+								    WaitedAhead(dcb, dw + size, {dst, sel == 1 ? uint32_t(value) : value, true, true, sel == 2})) {
+									predicted.push_back({dw, ev});
+									++stats.label_ahead;
+								}
 								label_releases.push_back({local_writes.size(), ev, strip});
 							}
+							body[ev] = event; // keep the CPU write-backs until the actual native wait
 						}
 						mirror_store(dst, std::span<const uint32_t>(bptr + 4, sel), false);
 						NoteOnce(12, "RELEASE_MEM label as the title wrote it");
@@ -6350,6 +6685,30 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 					}
 					context_state_op(bptr[0]);
 					reg_write = true;
+				} else if (op == IT_NOP && marker == R_PSSR) {
+					// A PSSR dispatch (PS5 Pro titles): the GPU's CP skips the NOP, so nothing writes its output unless
+					// the native upscaler does (KYTY_NATIVE_PSSR, upscaler/pssrBridge.h). Never silently: noted once.
+					NoteOnce(49, "R_PSSR: native output requires KYTY_NATIVE_PSSR=linear or hlx-hdr; probe only logs inputs");
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+					uint32_t                 left = 0;
+					NativeUpscaler::Boundary pssr;
+					if (NativeUpscaler::PssrPacket(source_va(static_cast<uint32_t>(dw), &left), bptr, body_count, m_compute_ring,
+					                               cond.active, labels && m_fence_va != 0, &pssr)) {
+						// The colour may come from draws: their colour/depth metadata leaves the CB/DB caches before the
+						// texture unit reads it (as for a display copy), then the boundary's full barriers.
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2eu); // FLUSH_AND_INV_CB_META
+						body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+						body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
+						emit_upscaler_boundary(pssr);
+						if (pssr.dispatch_id && NativePassCapture::Active()) {
+							NativePassCapture::Pass marker_pass;
+							marker_pass.pssr = pssr.dispatch_id;
+							marker_pass.shader = pssr.output_va;
+							NativePassCapture::Submit(marker_pass);
+						}
+					}
+#endif
 				}
 				// A plain NOP (AgcCbNop, workload markers) runs in place with direct runs, as the PS5's CP skips
 				// it: dropping it cut the title's run in two (ASTRO BOT: 44k -> 63k dwords a flip run from the
@@ -6424,7 +6783,11 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 					const uint32_t base = bptr[0];
 					const uint32_t last = base + body_count - 2;
 					for (uint32_t i = 1; i < body_count; i++) {
-						sh[base + (i - 1)] = bptr[i];
+						if constexpr (fast) {
+							sh.Set(base + (i - 1), bptr[i]);
+						} else {
+							sh[base + (i - 1)] = bptr[i];
+						}
 						mark_sh(base + (i - 1), bptr[i]);
 						writer(wsh, base + (i - 1), RegWriter::Set);
 						if (!register_once || (direct && !identity)) {
@@ -6607,10 +6970,18 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 						const uint32_t off   = Normalize(raw);
 						// Most registers have no side effect and no patch: the copy, the writer and S's valid bit.
 						if (raw < RegFile::kDense && kCxFlags[raw] == 0) {
-							cx[raw] = value;
+							if constexpr (fast) {
+								cx.SetDense(raw, value);
+							} else {
+								cx[raw] = value;
+							}
 							if (cp_shadow) {
 								wcx[raw] = static_cast<uint8_t>(RegWriter::Table);
-								vcx.set(raw);
+								if constexpr (fast) {
+									vcx[raw] = true;
+								} else {
+									vcx.set(raw);
+								}
 							}
 							loaded++;
 							continue;
@@ -6633,8 +7004,13 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 						const uint32_t raw   = pairs[2 * i];
 						const uint32_t value = pairs[2 * i + 1];
 						// No program address, no NOP and no patch (user data mostly): the copy, mark_sh, the writer.
-						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0) {
-							sh[raw] = value;
+						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0 &&
+						    (raw != kShRsrc3Gs || m_gs_cu_mask == 0)) {
+							if constexpr (fast) {
+								sh.SetDense(raw, value);
+							} else {
+								sh[raw] = value;
+							}
 							if ((kShFlags[raw] & kShUserData) != 0) {
 								mark_sh(raw, value);
 							}
@@ -7500,7 +7876,7 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 				log_draw(op, body_count >= 1 ? bptr[0] : 0, 0, false);
 				bool skipped = skip_draw();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				uint64_t composite_ud = 0;
+				uint64_t composite_ud = 0, composite_use = 0;
 				uint32_t composite_user = 0;
 				const uint64_t raster_ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
                 // Native 4K uses a raster postprocess consumer instead of the lower-resolution compute pass.
@@ -7528,7 +7904,7 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 					}
 				}
 
-				if (!skipped && labels && !cond.active && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
+				if (!skipped && labels && !cond.active && !(header & 1u) && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
 				    NativeUpscaler::CompositeDrawCount(bptr[0]) && NativeUpscaler::CompositeShaderMatch(raster_ps)) {
 					uint32_t ud[16] {}, have = 0;
 					for (uint32_t i = 0; i < 16; ++i) {
@@ -7544,8 +7920,11 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 						}
 						emit_upscaler_boundary(composite);
 						composite_user = NativeUpscaler::CompositeUserData(); // (DeS 0, GTA VI 2)
-						EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
-						EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						composite_use = composite.use;
+						std::vector<uint32_t> redirect;
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Cu + composite_user, static_cast<uint32_t>(composite_ud), false);
+						EmitSet(redirect, IT_SET_SH_REG, 0x00Du + composite_user, static_cast<uint32_t>(composite_ud >> 32u), false);
+						NativeUpscaler::AppendOnSuccess(body, composite.success_flag, redirect);
 					}
 				}
 #endif
@@ -7588,13 +7967,68 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 					}
 				}
 #endif
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
+				// PSSR frame generation: the display as the title's scene blit leaves it (its own tone mapping and
+				// dither, no UI yet) into this frame's HUD-less slot, right after the blit and before the UI blend.
+				uint64_t hud_reader = 0, stage_reader = 0;
+				std::vector<uint32_t> pssr_edges, pssr_hudless, pssr_stage;
+				if (!skipped && labels && !cond.active && !m_compute_ring && body_count >= 1 && bptr[0] == 3 &&
+				    !(dcb[dw] & 1u) && NativeUpscaler::PssrSceneBlit(raster_ps)) {
+					const uint32_t info = reg(cx, kCbColor0Info), a2 = reg(cx, kCbColor0Attrib2), a3 = reg(cx, kCbColor0Attrib3);
+					const uint32_t w = ((a2 >> 14u) & 0x3fffu) + 1u, h = (a2 & 0x3fffu) + 1u, tile = (a3 >> 14u) & 31u;
+					// One target, 8_8_8_8 UNORM, standard order, no DCC, the render-target tile, a single view.
+					const bool layout_ok = (reg(cx, kCbTargetMask) & ~0xfu) == 0 && ((info >> 2u) & 31u) == 10u &&
+					                       ((info >> 8u) & 7u) == 0u && ((info >> 11u) & 3u) == 0u && (info & kCbDccEnable) == 0 &&
+					                       tile == 27u && reg(cx, kCbColor0View) == 0;
+					const uint64_t base = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+					                      (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+					if (!layout_ok) {
+						static std::atomic<unsigned> rejected {0};
+						if (rejected.fetch_add(1) < 3)
+							std::fprintf(stderr, "[pssr framegen] scene blit layout: info=0x%x a3=0x%x mask=0x%x view=0x%x size=%ux%u\n", info,
+							             a3, reg(cx, kCbTargetMask), reg(cx, kCbColor0View), w, h);
+					} else {
+						const uint64_t table = reg(sh, 0x00eu) | (uint64_t(reg(sh, 0x00fu) & 0xffffu) << 32u);
+						if ((reg(cx, kCbTargetMask) & 7u) == 7u) NativeUpscaler::PssrEdgeAA(table, base, w, h, pssr_edges);
+						if (!NativeUpscaler::PssrStageBlitCapture(table, base, w, h, pssr_stage, stage_reader)) pssr_stage.clear();
+						if (!NativeUpscaler::FgPssrHudlessCopy(base, w, h, pssr_hudless, hud_reader)) pssr_hudless.clear();
+					}
+				}
+#endif
 				if (skipped) {
 					stats.draws_skipped++;
 				} else {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-				if (composite_ud != 0) {
+				if (!pssr_edges.empty() || !pssr_stage.empty() || !pssr_hudless.empty()) {
+					emit_barrier_raw(true); // scene blit -> AA -> stage capture -> HUD-less copy -> title UI
+					for (const auto* pass: {&pssr_edges, &pssr_stage, &pssr_hudless}) {
+						if (pass->empty()) continue;
+						body.insert(body.end(), pass->begin(), pass->end());
+						emit_barrier_raw(true);
+					}
+					for (const uint32_t off: NativeUpscaler::kTouchedSh) {
+						const auto* v = sh.Find(off);
+						EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, v != nullptr ? *v : 0u), true);
+					}
+					if (stage_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrStageBlit;
+						p.addr = stage_reader;
+						tracker_point(std::move(p));
+						flush_points();
+					}
+					if (hud_reader) {
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrHudless;
+						p.addr = hud_reader;
+						tracker_point(std::move(p));
+						flush_points();
+					}
+				}
+				if (composite_use) {
+					finish_import(composite_use); // EOP after the last raster sample, including the HUD copy
 					EmitSet(body, IT_SET_SH_REG, 0x00Cu + composite_user, PatchSh(0x00Cu + composite_user, reg(sh, 0x00Cu + composite_user)), false);
 					EmitSet(body, IT_SET_SH_REG, 0x00Du + composite_user, PatchSh(0x00Du + composite_user, reg(sh, 0x00Du + composite_user)), false);
 				}
@@ -7745,13 +8179,30 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 				}
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (upscaler_hit && NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
+				uint64_t consumer = 0;
+				if (labels && !m_compute_ring && !cond.active && !upscaler_hit && body_count == 4 && !(dcb[dw] & 1u) &&
+				    ((bptr[0] == 240 && bptr[1] == 135) || (bptr[0] == 60 && bptr[1] == 34) ||
+				     (Loader::GtaPssr::Live() && ((bptr[0] == 288 && bptr[1] == 162) || (bptr[0] == 320 && bptr[1] == 180)))) &&
+				    bptr[2] == 1 && (bptr[3] & 1u) && Loader::GtaPssr::Enabled()) {
+					const auto cs = (uint64_t(reg(sh, 0x20cu)) << 8u) | (uint64_t(reg(sh, 0x20du) & 255u) << 40u);
+					const auto table = uint64_t(reg(sh, 0x242u)) | (uint64_t(reg(sh, 0x243u) & 0xffffu) << 32u);
+					consumer = NativeUpscaler::ObservePssrPass(cs, table, bptr[0]);
+				}
 #endif
 				if (m_compute_ring) {
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					body[body.size() - size] |= 2u;
 				} else {
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
-					if (upscaler_hit) {
+					if (consumer) {
+						// Keep the game dispatch verbatim. It must precede the EOP in this IB.
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+						TrackerPoint p;
+						p.kind = TrackerPoint::Kind::PssrConsumer;
+						p.addr = consumer;
+						tracker_point(std::move(p));
+						flush_points();
+					} else if (upscaler_hit) {
 						if (!upscaler.skip_dispatch) {
 							body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size); // a copy: work follows it
 						}
@@ -7910,12 +8361,12 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 					cond.writes     = local_writes.size();
 					cond.seg_writes = segs.back().writes.size();
 					cond.fence_seq  = m_fence_seq;
-					cond.cx         = cx;
-					cond.sh         = sh;
-					cond.uc         = uc;
-					cond.wcx        = wcx;
-					cond.wsh        = wsh;
-					cond.wuc        = wuc;
+					cond.regs.cx    = cx;
+					cond.regs.sh    = sh;
+					cond.regs.uc    = uc;
+					cond.regs.wcx   = wcx;
+					cond.regs.wsh   = wsh;
+					cond.regs.wuc   = wuc;
 					cond.pushed     = cx_pushed;
 					cond.push_cond  = push_cond;
 					cond.lockstep   = push_cond != 0 && (addr == push_cond || reset_queue);
@@ -8077,7 +8528,9 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 		const uint32_t copied = in_place ? 0u : size;
 		const bool     passed = passed_on;
 		passed_on             = false;
-		if (direct && same && direct_cur.len != 0 && direct_cur.body + direct_cur.body_len == body_before &&
+		const bool grouped = same || (same_seg && body.size() - body_before == size &&
+		                              !predicted.empty() && predicted.back().dw == dw);
+		if (direct && grouped && direct_cur.len != 0 && direct_cur.body + direct_cur.body_len == body_before &&
 		    direct_cur.dw + direct_cur.len == dw) {
 			direct_cur.len += size;
 			direct_cur.body_len += copied;
@@ -8085,7 +8538,7 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 			direct_cur.passed |= passed;
 		} else if (direct) {
 			end_direct();
-			if (same) {
+			if (grouped) {
 				direct_cur = {static_cast<uint32_t>(body_before), copied, dw, size, in_place, false, passed, static_cast<uint32_t>(segs.size() - 1)};
 			}
 		}
@@ -8152,12 +8605,19 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 	if (replay_start && (!labels || (seg_keep.front() && !m_no_preamble))) {
 		EmitPreamble(start_preamble, stats, m_cx, m_sh, m_uc, m_cp);
 	}
-	m_cx        = std::move(cx);
-	m_saved_cx  = std::move(saved_cx);
+	if constexpr (fast) {
+		m_cx.SyncFrom(cx);
+		m_saved_cx.SyncFrom(saved_cx);
+		m_sh.SyncFrom(sh);
+		m_uc.SyncFrom(uc);
+	} else {
+		m_cx       = std::move(cx);
+		m_saved_cx = std::move(saved_cx);
+		m_sh       = std::move(sh);
+		m_uc       = std::move(uc);
+	}
 	m_cx_pushed = cx_pushed;
 	m_push_cond = push_cond;
-	m_sh = std::move(sh);
-	m_uc = std::move(uc);
 	m_writer_cx       = wcx;
 	m_writer_sh       = wsh;
 	m_writer_uc       = wuc;
@@ -8181,6 +8641,12 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 
 	// Copies body[from, to) to the IB, each direct run in it as IB2s into the guest's buffer. Returns,
 	// per run, (body offset where it ends, dwords removed up to there) to move later body offsets.
+	// Only now can a prediction authorize reusing guest bytes. A missed
+	// prediction keeps the original write-back at the original release, even
+	// if the wait split the buffer. No delayed flush across a held segment.
+	std::erase_if(predicted, [&](const Prediction& p) { return body[p.event] == dcb[p.dw + 1]; });
+	stats.label_fallback = static_cast<uint32_t>(predicted.size());
+	size_t fallback = 0;
 	size_t direct_next = 0;
 	auto   append_body = [&](uint32_t from, uint32_t to, bool last, uint32_t seg) {
 		std::vector<std::pair<uint32_t, int64_t>> removed;
@@ -8200,11 +8666,24 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 			const DirectRun& run = direct_runs[direct_next];
 			r.ib.insert(r.ib.end(), body.begin() + at, body.begin() + run.body);
 			uint32_t emitted = 0;
-			if (!run.ib2) { // short: its packets from the buffer, those run in place included
+			while (fallback < predicted.size() && predicted[fallback].dw < run.dw) ++fallback;
+			const auto end = run.dw + run.len;
+			const bool repair = fallback < predicted.size() && predicted[fallback].dw < end;
+			if (repair) {
+				// Runs can contain in-place packets with no body copy. Materialize
+				// all guest packets, replacing just the unconfirmed events.
+				const auto first = r.ib.size();
+				r.ib.insert(r.ib.end(), dcb.begin() + run.dw, dcb.begin() + end);
+				while (fallback < predicted.size() && predicted[fallback].dw < end) {
+					const auto& p = predicted[fallback++];
+					r.ib[first + (p.dw - run.dw) + 1] = body[p.event];
+				}
+				emitted = run.len;
+			} else if (!run.ib2) { // short: its packets from the buffer, those run in place included
 				r.ib.insert(r.ib.end(), dcb.begin() + run.dw, dcb.begin() + run.dw + run.len);
 				emitted = run.len;
 			}
-			for (uint32_t done = 0; run.ib2 && done < run.len;) {
+			for (uint32_t done = 0; run.ib2 && !repair && done < run.len;) {
 				uint32_t       left = 0;
 				const uint64_t va   = source_va(run.dw + done, &left, true);
 				const uint32_t take = std::min({left, run.len - done, max_ib2_dw});
@@ -8216,7 +8695,7 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 				done += take;
 				stats.direct_ib2++;
 			}
-			stats.direct_dw += run.ib2 ? run.len : 0u;
+			stats.direct_dw += run.ib2 && !repair ? run.len : 0u;
 			gone += static_cast<int64_t>(run.body_len) - emitted;
 			// An offset where a run starts is before it, also when pass_on left it no dwords in body (as when it was copied).
 			removed.emplace_back(run.body + std::max<uint32_t>(run.body_len, run.passed ? 1u : 0u), gone);
@@ -8351,14 +8830,52 @@ static const char* wait_ge_env = std::getenv("KYTY_NATIVE_GPU_WAIT_GE"); static 
 	r.refs = std::move(refs);
 	if (m_compact_refs) {
 		size_t buckets = 0;
-		for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
+		for (size_t w = m_bucket_lo; !fast && w < m_bucket_hi; w++) {
 			buckets += static_cast<size_t>(std::popcount(m_bucket_bits[w]));
 		}
-		r.ref_buckets.reserve(buckets);
-		for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
-			for (uint64_t bits = m_bucket_bits[w]; bits != 0; bits &= bits - 1) {
-				const uint64_t i = w * 64 + static_cast<uint64_t>(__builtin_ctzll(bits));
-				r.ref_buckets.push_back(static_cast<uint32_t>(i < kLowBuckets ? i : (kExtBase >> kBucketShift) + i - kLowBuckets));
+		if constexpr (fast) {
+			// The same list, written in place: a word's buckets all lie in one window. The words between the low window's
+			// last bucket and the extended one's first are mostly 0, and the span often crosses both: eight at a time.
+			constexpr size_t kWords = (kLowBuckets + kExtBuckets) / 64;
+			std::array<uint16_t, kWords> nonzero; // the indices of the words with a bit, the first `n`
+			size_t                        n       = 0;
+			const uint64_t*               bits_at = m_bucket_bits.data();
+			static_assert(kWords % 8 == 0);
+			for (size_t w = 0; w < kWords; w += 8) {
+				const uint64_t* p = bits_at + w;
+				if ((p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) == 0) {
+					continue;
+				}
+				for (size_t k = 0; k < 8; k++) {
+					nonzero[n] = static_cast<uint16_t>(w + k);
+					n += p[k] != 0 ? 1u : 0u;
+				}
+			}
+			if (n != 0) {
+				m_bucket_lo = std::min<size_t>(m_bucket_lo, nonzero[0]);
+				m_bucket_hi = std::max<size_t>(m_bucket_hi, nonzero[n - 1] + 1u);
+			}
+			bucket_bounds.open = false;
+			buckets            = 0;
+			for (size_t i = 0; i < n; i++) {
+				buckets += static_cast<size_t>(std::popcount(bits_at[nonzero[i]]));
+			}
+			r.ref_buckets.resize(buckets);
+			uint32_t* out = r.ref_buckets.data();
+			for (size_t i = 0; i < n; i++) {
+				const uint64_t nz = nonzero[i];
+				const uint64_t base = nz < kLowBuckets / 64 ? nz * 64 : (kExtBase >> kBucketShift) + nz * 64 - kLowBuckets;
+				for (uint64_t bits = bits_at[nz]; bits != 0; bits &= bits - 1) {
+					*out++ = static_cast<uint32_t>(base + static_cast<uint64_t>(std::countr_zero(bits)));
+				}
+			}
+		} else {
+			r.ref_buckets.reserve(buckets);
+			for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
+				for (uint64_t bits = m_bucket_bits[w]; bits != 0; bits &= bits - 1) {
+					const uint64_t i = w * 64 + static_cast<uint64_t>(__builtin_ctzll(bits));
+					r.ref_buckets.push_back(static_cast<uint32_t>(i < kLowBuckets ? i : (kExtBase >> kBucketShift) + i - kLowBuckets));
+				}
 			}
 		}
 	}

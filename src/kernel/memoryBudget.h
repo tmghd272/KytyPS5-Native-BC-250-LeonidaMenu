@@ -24,7 +24,7 @@ struct GuestMemoryPlan {
 
 // The override only ever grows the arena: a smaller value than the console's own is ignored.
 inline GuestMemoryPlan PlanGuestMemory(uint64_t budget, uint64_t cache_size, uint64_t table_overhead,
-                                       uint64_t flexible, uint64_t direct_mib_override) {
+                                       uint64_t flexible, uint64_t direct_mib_override, uint64_t shrink_mib = 0) {
 	GuestMemoryPlan plan;
 	if (budget <= cache_size + table_overhead + flexible) {
 		return plan; // the budget cannot even hold the reservations
@@ -38,6 +38,13 @@ inline GuestMemoryPlan PlanGuestMemory(uint64_t budget, uint64_t cache_size, uin
 			plan.guest_memory = wanted + flexible;
 		}
 	}
+	// Etisare bcb2ad3: subtract only after the override, preserving flexible memory.
+	// Bound before multiplying: even callers outside the env parser cannot overflow.
+	const uint64_t floor = (budget - cache_size - table_overhead - flexible) / 2u;
+	const uint64_t room = plan.direct > floor ? plan.direct - floor : 0;
+	const uint64_t take = shrink_mib > room / (1024ull * 1024ull) ? room : shrink_mib * 1024ull * 1024ull;
+	plan.direct -= take;
+	plan.guest_memory -= take;
 	plan.valid = true;
 	return plan;
 }

@@ -1,0 +1,115 @@
+--- src/graphics/presentation/gameMenu.cpp
++++ src/graphics/presentation/gameMenu.cpp
+@@ -34,6 +34,7 @@ struct MenuState {
+ 	Page page     = Page::Closed;
+ 	int  selected = 0;
+ 	int  gfx_cat  = 0; // 0 = All categories, 1..N = specific game category
++	bool editing  = false; // A pressed on a value row: Left/Right now change it, B or A finishes
+ };
+ 
+ std::mutex            g_mutex;
+@@ -174,7 +175,7 @@ void Activate(const MenuState& state) {
+ 		switch (state.selected) {
+ 			case ItemResume: SetState({}); break;
+ 			case ItemMonitoring: StepMonitoring(1); break;
+-			case ItemExit: SetState({Page::ConfirmExit, ConfirmExitGame, 0}); break;
++			case ItemExit: SetState({Page::ConfirmExit, ConfirmCancel, 0}); break; // starts on Cancel: a double tap of A must not quit
+ 			default: break;
+ 		}
+ 		return;
+@@ -272,12 +273,47 @@ bool SwitchTab(int direction) {
+ 	return true;
+ }
+ 
++// Rows whose value Left/Right changes. A selects such a row first; only then do the arrows act on it.
++bool RowAdjustable(const MenuState& state) {
++	if (state.page == Page::Main) {
++		return state.selected == ItemMonitoring;
++	}
++	if (state.page == Page::Upscaling) {
++		return NativeUpscaler::TitleSupported() && (state.selected == UpItemUpscaler || state.selected == UpItemFrameGen);
++	}
++	if (state.page == Page::Graphics) {
++		const auto snap = Loader::GraphicsSettings::Snapshot();
++		if (!snap.supported) {
++			return false;
++		}
++		const int n_set = static_cast<int>(FilteredGraphicsIndices(snap, state.gfx_cat).size());
++		return state.selected >= 0 && state.selected <= n_set; // category row and the settings, not the action rows
++	}
++	return false;
++}
++
+ // Navigation shared by the gamepad and the keyboard. True when the menu took the input.
+ bool Navigate(int up_down, int left_right, bool accept, bool back) {
+ 	MenuState state = GetState();
+ 	if (state.page == Page::Closed) {
+ 		return false;
+ 	}
++	if (state.editing && (accept || back)) { // A or B: done with this value
++		state.editing = false;
++		SetState(state);
++		return true;
++	}
++	if (!state.editing && up_down == 0 && left_right == 0 && accept && RowAdjustable(state)) {
++		state.editing = true; // first A: pick the row; nothing changes until Left/Right
++		SetState(state);
++		return true;
++	}
++	if (!state.editing && left_right != 0) {
++		return true; // arrows do nothing until A has picked a value
++	}
++	if (state.editing && up_down != 0) {
++		return true; // locked on the value while it is being changed
++	}
+ 	if (up_down != 0) {
+ 		const int count = ItemCount(state);
+ 		state.selected  = (state.selected + up_down + count) % count;
+@@ -466,7 +502,7 @@ void DrawGameMenu(vk::Extent2D extent) {
+         const float  width  = ImGui::GetContentRegionAvail().x;
+         if (selected) {
+             ImGui::GetWindowDrawList()->AddRectFilled(start, {start.x + width, start.y + row_height},
+-                                                      IM_COL32(255, 255, 255, 22), 3.0f * scale);
++                                                      state.editing ? IM_COL32(255, 176, 64, 46) : IM_COL32(255, 255, 255, 22), 3.0f * scale);
+             ImGui::GetWindowDrawList()->AddRectFilled(start, {start.x + 3.0f * scale, start.y + row_height},
+                                                       IM_COL32(255, 176, 64, 255));
+         }
+@@ -486,7 +522,7 @@ void DrawGameMenu(vk::Extent2D extent) {
+             if (core.size() >= 4 && core.compare(0, 2, "< ") == 0 && core.compare(core.size() - 2, 2, " >") == 0) {
+                 core = core.substr(2, core.size() - 4);
+                 if (!core.empty() && core.back() == '*') { core.pop_back(); changed = true; }
+-                if (selected) core = "<  " + core + "  >";
++                if (selected && state.editing) core = "<  " + core + "  >";
+             }
+             if (badge == "!") badge = "GAME";
+             if (badge == "RESTART*") badge = "RESTART";
+@@ -734,7 +770,7 @@ void DrawGameMenu(vk::Extent2D extent) {
+                 ImGui::TextWrapped("%s", snap.last_action_message.c_str());
+                 ImGui::PopStyleColor();
+             } else {
+-                ImGui::TextDisabled("Left / Right changes the value. Apply Changes keeps it.");
++                ImGui::TextDisabled(state.editing ? "Left / Right changes the value. A or B when done." : "Press A on a row to change it. Apply Changes keeps your changes.");
+             }
+             ImGui::PopFont();
+         }
+@@ -904,13 +940,18 @@ void DrawGameMenu(vk::Extent2D extent) {
+ 				SDL_free(ids);
+ 			}
+ 		}
+-		const std::pair<const char*, const char*> kKeys[] = {
++		const std::pair<const char*, const char*> kBrowse[] = {
+ 		    {names.ok, "select"}, {names.back, "back"}, {names.lb, "tabs"}, {names.close, "close"}};
++		const std::pair<const char*, const char*> kEdit[] = {
++		    {"Left / Right", "change"}, {names.ok, "done"}, {names.back, "done"}};
++		const auto* kKeys = state.editing ? kEdit : kBrowse;
++		const int   n_keys = state.editing ? 3 : 4;
+ 		auto*        draw = ImGui::GetWindowDrawList();
+ 		const ImVec2 pos  = ImGui::GetCursorScreenPos();
+ 		const float  h    = ImGui::GetTextLineHeight() + 6.0f * scale;
+ 		float        x    = pos.x;
+-		for (const auto& [key, what] : kKeys) {
++		for (int ki = 0; ki < n_keys; ++ki) {
++			const auto& [key, what] = kKeys[ki];
+ 			const ImVec2 ks = ImGui::CalcTextSize(key);
+ 			draw->AddRect({x, pos.y}, {x + ks.x + 14.0f * scale, pos.y + h}, IM_COL32(255, 255, 255, 70), 4.0f * scale, 0, 1.0f * scale);
+ 			draw->AddText({x + 7.0f * scale, pos.y + 3.0f * scale}, IM_COL32(200, 204, 212, 255), key);

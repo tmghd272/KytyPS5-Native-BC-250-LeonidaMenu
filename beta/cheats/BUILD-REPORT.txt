@@ -114,4 +114,4 @@ PPSA38500 PPSA38500_01.002.001_784251f4.json: left out "Spawn: Buzzard (Heli)" (
 PPSA38500 PPSA38500_01.002.001_784251f4.json: left out "Spawn: Valkyrie (Heli)" (writes bytes an earlier file's entry writes, at 0x8f6b000)
 PPSA38500 PPSA38500_01.002.001_784251f4.json: left out "Spawn: Volatus (Heli)" (writes bytes an earlier file's entry writes, at 0x8f6b000)
 PPSA38500 01.002.001: 36 entries from 4 files (verified)
-wrote PPSA01341_01.007.000.json, PPSA03671_01.001.005.json, PPSA21567_01.018.000.json, PPSA26344_02.002.000.json, PPSA38500_01.002.001.json to /home/david/kyty/work/update-0.1.1-20261206/beta/patches
+wrote PPSA01341_01.007.000.json, PPSA03671_01.001.005.json, PPSA21567_01.018.000.json, PPSA26344_02.002.000.json, PPSA38500_01.002.001.json to beta/patches

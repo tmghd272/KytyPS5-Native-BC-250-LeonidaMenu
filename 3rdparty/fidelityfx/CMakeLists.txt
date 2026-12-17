@@ -36,7 +36,7 @@ target_include_directories(kyty_fidelityfx
 	PUBLIC "${ffx_dir}/include"
 	PRIVATE "${ffx_dir}/src" "${ffx_dir}/src/backends/shared" "${ffx_dir}/src/components"
 	        "${ffx_dir}/src/shared")
-target_compile_definitions(kyty_fidelityfx PRIVATE FFX_FI FFX_OF)
+target_compile_definitions(kyty_fidelityfx PRIVATE FFX_FI FFX_OF PUBLIC KYTY_FFX_COMPUTE_ONLY)
 target_link_libraries(kyty_fidelityfx PUBLIC Vulkan::Headers)
 # (ffx_linux_compat.h: the Vulkan calls routed to the emulator's dispatcher, and on Linux the MSVC library extensions.)
 if(WIN32)

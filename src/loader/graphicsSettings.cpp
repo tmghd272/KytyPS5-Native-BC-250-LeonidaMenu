@@ -1,4 +1,5 @@
 #include "loader/graphicsSettings.h"
+#include "loader/gtaRenderScaleProbe.h"
 
 #include "common/file.h"
 #include "common/stringUtils.h"
@@ -42,6 +43,7 @@ enum class GameId : uint8_t {
 	Yotei,
 	DemonsSouls,
 	AstroBot,
+	Wolverine,
 };
 
 struct CodePatch {
@@ -129,6 +131,13 @@ struct AstroCaptured {
 	uint64_t cfg_ptr = 0;
 };
 
+struct WolverineCaptured {
+	bool     ready       = false;
+	uint8_t  orig_rt_848 = 0;
+	uint8_t  orig_rt_818 = 0;
+	uint32_t orig_rt_810 = 0;
+};
+
 struct EngineState {
 	GameId                game        = GameId::None;
 	bool                  supported   = false;
@@ -161,10 +170,11 @@ struct EngineState {
 	int      smoke_stage               = 0;
 
 	// Per-game captured runtime structures
-	GtaViCaptured  gta {};
-	YoteiCaptured  yotei {};
-	DemonsCaptured demons {};
-	AstroCaptured  astro {};
+	GtaViCaptured     gta {};
+	YoteiCaptured     yotei {};
+	DemonsCaptured    demons {};
+	AstroCaptured     astro {};
+	WolverineCaptured wolverine {};
 };
 
 std::mutex        g_mutex;
@@ -287,10 +297,14 @@ std::string FormatRawValue(const RuntimeSetting& st, double val) {
 
 std::string FormatValue(const RuntimeSetting& st, bool has_val, double val) {
 	if (!has_val) {
-		if (st.original_known) return FormatRawValue(st, st.original_value);
+		if (st.original_known) return FormatRawValue(st, st.original_value) + " (Default)";
 		return "Unchanged";
 	}
-	return FormatRawValue(st, val);
+	std::string raw = FormatRawValue(st, val);
+	if (st.original_known && ValuesEqual(st, val, st.original_value)) {
+		raw += " (Default)";
+	}
+	return raw;
 }
 
 double ClampSettingValue(const RuntimeSetting& st, double v) {
@@ -1553,6 +1567,287 @@ bool ApplyLiveTransaction(EngineState& s) {
 } // namespace AstroBot
 
 // ============================================================================
+// Marvel's Wolverine (PPSA03671 01.001.005) — Static Renderer Globals & Frame Table
+// ============================================================================
+namespace Wolverine {
+
+// Verified against eboot.bin sha256 3f15c99ec93aaf827b2d0338ee730400be12ebc7c20ebfe76773597d015f5497.
+// Static renderer globals in .bss (0xbeab...) and frame-rate table in .data (0x9b7c0c8).
+constexpr uint64_t kRvaRtAdvanced848 = 0xbeab848; // uint8_t (0=Off, 1=On)
+constexpr uint64_t kRvaRtAdvanced818 = 0xbeab818; // uint8_t (0=Off, 1=On)
+constexpr uint64_t kRvaRtAdvanced810 = 0xbeab810; // uint32_t (0=Off, 3=On)
+constexpr uint64_t kRvaFidelityFps   = 0x9b7c0c8; // float in 0x9b7c060 row 6 (stock 30.0f)
+
+enum class FieldKind : uint8_t {
+	BoolDirect,      // uint8_t: 1 = Enabled, 0 = Disabled
+	BoolDisableFlag, // uint8_t: 0 = Enabled, 1 = Disabled (engine disable flag)
+	FloatScale,      // float intensity multiplier (0.0..1.0)
+	RtAdvancedGroup, // atomic triple (0xbeab848, 0xbeab818, 0xbeab810)
+	FidelityFpsSel,  // float 30/40/60 at 0x9b7c0c8
+};
+
+struct FieldSpec {
+	const char* id;
+	const char* category;
+	const char* label;
+	const char* desc;
+	ControlKind kind;
+	FieldKind   field_kind;
+	uint64_t    rva;
+	double      min_v;
+	double      max_v;
+	double      step;
+	double      stock_hint;
+	const char* suffix;
+};
+
+constexpr FieldSpec kFields[] = {
+    // 1. Lighting & Reflections
+    {"ambient_occlusion", "Lighting & Reflections", "Ambient Occlusion (SSAO / XeGTAO)",
+     "Enables or disables screen-space ambient occlusion (0xbeab6dd disable flag; consumer 0x3ec0973 -> AO/SSAO 0x3cdca4b).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab6dd, 0.0, 1.0, 1.0, 1.0, ""},
+    {"reflections", "Lighting & Reflections", "Screen-Space & RT Reflections",
+     "Enables or disables reflection passes (0xbeab6e1 disable flag; gates SSR 0x3d18672, BlendedRayTracing 0x3d18743, RayTracingReflections 0x3ee83ba).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab6e1, 0.0, 1.0, 1.0, 1.0, ""},
+    {"rt_reflections", "Lighting & Reflections", "Ray-Traced Reflections (Hardware RT)",
+     "Toggles hardware ray-traced reflections flag (0xbeab816; consumers 0x3cc42e7, 0x3ede0fe, 0x3ee4451, 0x3effc25).",
+     ControlKind::Toggle, FieldKind::BoolDirect, 0xbeab816, 0.0, 1.0, 1.0, 1.0, ""},
+    {"rt_advanced", "Lighting & Reflections", "Advanced Ray Tracing (RT Shadows & AO)",
+     "Atomically toggles advanced RT flags (0xbeab848, 0xbeab818, 0xbeab810; PlayerSettingsSystemShared 0x4ace17d..0x4ace216).",
+     ControlKind::Toggle, FieldKind::RtAdvancedGroup, kRvaRtAdvanced848, 0.0, 1.0, 1.0, 0.0, ""},
+
+    // 2. Atmosphere & Fog
+    {"volumetric_fog", "Atmosphere & Fog", "Volumetric Fog",
+     "Enables or disables volumetric fog pass (0xbeab70d disable flag; consumer 0x3ec08c1 -> VolumetricFogInitialize 0x3b2542d).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab70d, 0.0, 1.0, 1.0, 1.0, ""},
+    {"atmospheric_fog", "Atmosphere & Fog", "Atmospheric / Distance Fog",
+     "Enables or disables global distance & volumetric fog (0xbeab70c disable flag; consumer 0x3ec0898 -> Fog 0x3b27f06).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab70c, 0.0, 1.0, 1.0, 1.0, ""},
+
+    // 3. Post-Processing
+    {"bloom", "Post-Processing", "Bloom",
+     "Enables or disables HDR bloom (0xbeab70b -no_bloom flag; consumers 0x3ec020d, 0x3ec0861 -> ToneMap 0x3ecd728).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab70b, 0.0, 1.0, 1.0, 1.0, ""},
+    {"depth_of_field", "Post-Processing", "Depth of Field",
+     "Enables or disables camera depth-of-field blur (0xbeab719 disable flag; consumers 0x3ec08f9, 0x3fb462b).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab719, 0.0, 1.0, 1.0, 1.0, ""},
+    {"motion_blur_strength", "Post-Processing", "Motion Blur Strength",
+     "Scales camera & object motion blur intensity (0xbeab4e0; consumer 0x3ec0ae0 -> [pp+0x308]; 0.00 disables motion blur).",
+     ControlKind::FloatSlider, FieldKind::FloatScale, 0xbeab4e0, 0.0, 1.0, 0.10, 1.0, "x"},
+    {"film_grain_strength", "Post-Processing", "Film Grain Strength",
+     "Scales post-process film grain intensity (0xbeab4ec; consumer 0x3ec0b04 -> ToneMap 0x3ecfca2; 0.00 disables film grain).",
+     ControlKind::FloatSlider, FieldKind::FloatScale, 0xbeab4ec, 0.0, 1.0, 0.10, 1.0, "x"},
+    {"chromatic_aberration", "Post-Processing", "Chromatic Aberration",
+     "Enables or disables lens chromatic aberration (0xbeab4e9; consumer 0x3ec0b31 -> ToneMap 0x3ecef7d).",
+     ControlKind::Toggle, FieldKind::BoolDirect, 0xbeab4e9, 0.0, 1.0, 1.0, 1.0, ""},
+    {"vignette", "Post-Processing", "Vignette",
+     "Enables or disables screen-edge vignette darkening (0xbeab716 disable flag; consumer 0x3ec087b -> ToneMap 0x3ecfd35).",
+     ControlKind::Toggle, FieldKind::BoolDisableFlag, 0xbeab716, 0.0, 1.0, 1.0, 1.0, ""},
+
+    // 4. Display & Frame Pacing
+    {"fidelity_fps_target", "Display & Frame Pacing", "Fidelity Mode Target FPS",
+     "Adjusts Fidelity mode target frame rate in the frame-rate table (0x9b7c0c8; stock 30 FPS). Detects conflict with 60 FPS cheat.",
+     ControlKind::Selector, FieldKind::FidelityFpsSel, kRvaFidelityFps, 0.0, 2.0, 1.0, 0.0, ""},
+};
+
+std::vector<ByteSig> Fingerprints() {
+	// Strictly immutable .text instructions (never patched by community cheats or render presets).
+	return {
+	    {0x4acde5b, {0xc5, 0xfa, 0x11, 0x15, 0x7d, 0xd6, 0x3d, 0x07}}, // vmovss [0xbeab4e0], xmm2
+	    {0x4acdec2, {0xc5, 0xfa, 0x11, 0x15, 0x22, 0xd6, 0x3d, 0x07}}, // vmovss [0xbeab4ec], xmm2
+	    {0x4acdf08, {0x0f, 0x94, 0x05, 0x0a, 0xd8, 0x3d, 0x07}},       // sete   [0xbeab719]
+	    {0x3ec0861, {0x40, 0x0a, 0x35, 0xa3, 0xae, 0xfe, 0x07}},       // or     sil, [0xbeab70b]
+	    {0x3ec08c1, {0x0f, 0xb6, 0x35, 0x45, 0xae, 0xfe, 0x07}},       // movzx  esi, byte [0xbeab70d]
+	    {0x3ec0973, {0x80, 0x3d, 0x63, 0xad, 0xfe, 0x07, 0x00}},       // cmp    byte [0xbeab6dd], 0
+	    {0x3ec09b6, {0x80, 0x3d, 0x24, 0xad, 0xfe, 0x07, 0x01}},       // cmp    byte [0xbeab6e1], 1
+	    {0x3f846cb, {0x48, 0x8d, 0x15, 0x8e, 0x79, 0xbf, 0x05}},       // lea    rdx, [0x9b7c060]
+	    {0x4ace204, {0x88, 0x05, 0x3e, 0xd6, 0x3d, 0x07, 0x88, 0x05, 0x08, 0xd6, 0x3d, 0x07, 0x89, 0x0d, 0xfa, 0xd5, 0x3d, 0x07}},
+	};
+}
+
+double FpsFloatToChoice(float fps) {
+	if (fps >= 50.0f) return 2.0; // 60 FPS
+	if (fps >= 35.0f) return 1.0; // 40 FPS
+	return 0.0;                   // 30 FPS (Stock)
+}
+
+float ChoiceToFpsFloat(double choice) {
+	const int idx = std::clamp(static_cast<int>(std::llround(choice)), 0, 2);
+	if (idx == 2) return 60.0f;
+	if (idx == 1) return 40.0f;
+	return 30.0f;
+}
+
+void BuildCatalog(EngineState& s) {
+	s.game_name  = "Marvel's Wolverine";
+	s.categories = {"Lighting & Reflections", "Atmosphere & Fog", "Post-Processing", "Display & Frame Pacing"};
+	for (const auto& f: kFields) {
+		RuntimeSetting st;
+		st.id          = f.id;
+		st.category    = f.category;
+		st.label       = f.label;
+		st.description = f.desc;
+		st.kind        = f.kind;
+		st.apply_mode  = ApplyMode::Live;
+		st.min_value   = f.min_v;
+		st.max_value   = f.max_v;
+		st.step        = f.step;
+		st.stock_hint  = f.stock_hint;
+		st.unit_suffix = f.suffix;
+        if (st.id == "bloom") st.conflicting_cheat_names = {"No Bloom", "No Bloom (ZiZc3)"};
+        if (st.id == "depth_of_field") st.conflicting_cheat_names = {"No depth of field", "No depth of field (TeeKay87)", "No depth of field (ZiZc3)"};
+        if (st.id == "motion_blur_strength") st.conflicting_cheat_names = {"No Motion Blur", "No Motion Blur (TeeKay87)", "No Motion Blur (ZiZc3)"};
+        if (st.id == "vignette") st.conflicting_cheat_names = {"No Vignette", "No Vignette (ZiZc3)"};
+        if (f.field_kind == FieldKind::FidelityFpsSel) {
+			st.choices                 = {"30 FPS (Stock)", "40 FPS", "60 FPS"};
+			st.watched_rvas            = {kRvaFidelityFps};
+			st.conflicting_cheat_names = {"60 FPS (60 Hz) (zer0day)", "60 FPS (TeeKay87)", "40 FPS (TeeKay87)", "Unlock FPS (ZiZc3, Criminal, HSgod)", "60 FPS", "40 FPS", "Unlock FPS"};
+		}
+		s.settings.push_back(std::move(st));
+	}
+}
+
+bool TryCaptureOriginals(EngineState& s) {
+	if (s.flip_count < 30) return false;
+	if (s.wolverine.ready) return true;
+	float fps = 0.0f;
+	float mb  = 0.0f;
+	float fg  = 0.0f;
+	if (!InsideModule(s, kRvaFidelityFps, sizeof(float)) || !InsideModule(s, kRvaRtAdvanced848, 1)) return false;
+	if (!SafeRead(s.base_vaddr + kRvaFidelityFps, &fps) || !std::isfinite(fps) || fps < 15.0f || fps > 240.0f) return false;
+	if (!SafeRead(s.base_vaddr + 0xbeab4e0, &mb) || !std::isfinite(mb)) return false;
+	if (!SafeRead(s.base_vaddr + 0xbeab4ec, &fg) || !std::isfinite(fg)) return false;
+	uint8_t  v848 = 0, v818 = 0;
+	uint32_t v810 = 0;
+	if (!SafeRead(s.base_vaddr + kRvaRtAdvanced848, &v848) ||
+	    !SafeRead(s.base_vaddr + kRvaRtAdvanced818, &v818) ||
+	    !SafeRead(s.base_vaddr + kRvaRtAdvanced810, &v810)) {
+		return false;
+	}
+	s.wolverine.orig_rt_848 = v848;
+	s.wolverine.orig_rt_818 = v818;
+	s.wolverine.orig_rt_810 = v810;
+	s.wolverine.ready       = true;
+	return true;
+}
+
+void ReadbackAll(EngineState& s, bool capture_originals) {
+	if (!s.wolverine.ready) return;
+	for (const auto& f: kFields) {
+		double eff = 0.0;
+		bool   ok  = false;
+		switch (f.field_kind) {
+			case FieldKind::BoolDirect: {
+				uint8_t v = 0;
+				ok        = SafeRead(s.base_vaddr + f.rva, &v);
+				eff       = v != 0 ? 1.0 : 0.0;
+				break;
+			}
+			case FieldKind::BoolDisableFlag: {
+				uint8_t v = 0;
+				ok        = SafeRead(s.base_vaddr + f.rva, &v);
+				eff       = v == 0 ? 1.0 : 0.0;
+				break;
+			}
+			case FieldKind::FloatScale: {
+				float v = 0.0f;
+				ok      = SafeRead(s.base_vaddr + f.rva, &v) && std::isfinite(v);
+				eff     = v;
+				break;
+			}
+			case FieldKind::RtAdvancedGroup: {
+				uint8_t  v848 = 0, v818 = 0;
+				uint32_t v810 = 0;
+				ok            = SafeRead(s.base_vaddr + kRvaRtAdvanced848, &v848) &&
+				                SafeRead(s.base_vaddr + kRvaRtAdvanced818, &v818) &&
+				                SafeRead(s.base_vaddr + kRvaRtAdvanced810, &v810);
+				// In Performance mode the game sets 0xbeab810 = 3 while keeping 0xbeab848 = 0 and 0xbeab818 = 0,
+				// so only the two boolean RT flags indicate whether Advanced Ray Tracing is active.
+				eff = (v848 != 0 || v818 != 0) ? 1.0 : 0.0;
+				break;
+			}
+			case FieldKind::FidelityFpsSel: {
+				float v = 0.0f;
+				ok      = SafeRead(s.base_vaddr + f.rva, &v) && std::isfinite(v) && v >= 15.0f && v <= 240.0f;
+				eff     = FpsFloatToChoice(v);
+				break;
+			}
+		}
+		if (!ok) continue;
+		if (auto* st = FindSetting(s, f.id)) {
+			st->effective_known = true;
+			st->effective_value = eff;
+			if (capture_originals && !st->original_known) {
+				st->original_known = true;
+				st->original_value = eff;
+			}
+			if (st->has_override && !st->conflict) {
+				st->overwritten_by_game = !ValuesEqual(*st, eff, st->desired_value);
+			} else {
+				st->overwritten_by_game = false;
+			}
+		}
+	}
+}
+
+bool ApplyLiveTransaction(EngineState& s) {
+	if (!s.wolverine.ready) return false;
+	// Pre-validate every writable address before modifying a single byte.
+	for (const auto& f: kFields) {
+		const size_t sz = (f.field_kind == FieldKind::FloatScale || f.field_kind == FieldKind::FidelityFpsSel) ? 4u : 1u;
+		if (!IsGuestRangeAccessible(s.base_vaddr + f.rva, sz, true)) return false;
+	}
+	if (!IsGuestRangeAccessible(s.base_vaddr + kRvaRtAdvanced818, 1, true) ||
+	    !IsGuestRangeAccessible(s.base_vaddr + kRvaRtAdvanced810, 4, true)) {
+		return false;
+	}
+
+	for (const auto& f: kFields) {
+		const auto* st = FindSetting(s, f.id);
+		if (!st || st->conflict) continue;
+		if (!st->has_override && !st->original_known) continue;
+		const double val = st->has_override ? st->desired_value : st->original_value;
+		switch (f.field_kind) {
+			case FieldKind::BoolDirect: {
+				const uint8_t bv = val >= 0.5 ? 1u : 0u;
+				if (!SafeWrite(s.base_vaddr + f.rva, bv)) return false;
+				break;
+			}
+			case FieldKind::BoolDisableFlag: {
+				const uint8_t bv = val >= 0.5 ? 0u : 1u;
+				if (!SafeWrite(s.base_vaddr + f.rva, bv)) return false;
+				break;
+			}
+			case FieldKind::FloatScale: {
+				const float fv = static_cast<float>(val);
+				if (!SafeWrite(s.base_vaddr + f.rva, fv)) return false;
+				break;
+			}
+			case FieldKind::RtAdvancedGroup: {
+				const uint8_t  v848 = st->has_override ? (val >= 0.5 ? 1u : 0u) : s.wolverine.orig_rt_848;
+				const uint8_t  v818 = st->has_override ? (val >= 0.5 ? 1u : 0u) : s.wolverine.orig_rt_818;
+				const uint32_t v810 = st->has_override ? (val >= 0.5 ? 3u : 0u) : s.wolverine.orig_rt_810;
+				if (!SafeWrite(s.base_vaddr + kRvaRtAdvanced848, v848) ||
+				    !SafeWrite(s.base_vaddr + kRvaRtAdvanced818, v818) ||
+				    !SafeWrite(s.base_vaddr + kRvaRtAdvanced810, v810)) {
+					return false;
+				}
+				break;
+			}
+			case FieldKind::FidelityFpsSel: {
+				const float fv = ChoiceToFpsFloat(val);
+				if (!SafeWrite(s.base_vaddr + f.rva, fv)) return false;
+				break;
+			}
+		}
+	}
+	ReadbackAll(s, false);
+	return true;
+}
+
+} // namespace Wolverine
+
+// ============================================================================
 // Shared Dispatch Helpers
 // ============================================================================
 
@@ -1578,6 +1873,7 @@ bool TryCaptureGameOriginals(EngineState& s) {
 		case GameId::Yotei: return Yotei::TryCaptureOriginals(s);
 		case GameId::DemonsSouls: return DemonsSouls::TryCaptureOriginals(s);
 		case GameId::AstroBot: return AstroBot::TryCaptureOriginals(s);
+		case GameId::Wolverine: return Wolverine::TryCaptureOriginals(s);
 		default: return false;
 	}
 }
@@ -1588,6 +1884,7 @@ void ReadbackGame(EngineState& s, bool capture_originals) {
 		case GameId::Yotei: Yotei::ReadbackAll(s, capture_originals); break;
 		case GameId::DemonsSouls: DemonsSouls::ReadbackAll(s, capture_originals); break;
 		case GameId::AstroBot: AstroBot::ReadbackAll(s, capture_originals); break;
+		case GameId::Wolverine: Wolverine::ReadbackAll(s, capture_originals); break;
 		default: break;
 	}
 }
@@ -1598,6 +1895,7 @@ bool ApplyLiveGame(EngineState& s) {
 		case GameId::Yotei: return Yotei::ApplyLiveTransaction(s);
 		case GameId::DemonsSouls: return DemonsSouls::ApplyLiveTransaction(s);
 		case GameId::AstroBot: return AstroBot::ApplyLiveTransaction(s);
+		case GameId::Wolverine: return Wolverine::ApplyLiveTransaction(s);
 		default: return false;
 	}
 }
@@ -1812,6 +2110,14 @@ void Initialize(Program* main_program, const std::filesystem::path& render_prese
 		g_state.game      = GameId::AstroBot;
 		g_state.supported = true;
 		AstroBot::BuildCatalog(g_state);
+	} else if (Common::EqualNoCase(title_id, "PPSA03671") && version == "01.001.005") {
+		if (!VerifySignatures(g_state, Wolverine::Fingerprints())) {
+			g_state.status_message = "Marvel's Wolverine 01.001.005 fingerprint mismatch; graphics overrides disabled";
+			return;
+		}
+		g_state.game      = GameId::Wolverine;
+		g_state.supported = true;
+		Wolverine::BuildCatalog(g_state);
 	} else {
 		g_state.status_message = "No verified graphics profile for " + title_id + " (" + version + ")";
 		return;
@@ -1862,6 +2168,9 @@ void Clear() {
 }
 
 void OnFrameBoundary() {
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
+	GtaRenderScaleProbe::OnFlip();
+#endif
 	if (!g_active.load(std::memory_order_relaxed)) return;
 	const uint64_t flip = g_flips.fetch_add(1, std::memory_order_relaxed) + 1;
 	if (!g_needs_work.load(std::memory_order_acquire)) return;
@@ -1992,14 +2301,6 @@ MenuSnapshot Snapshot() {
 	return snap;
 }
 
-void RestoreStaged(const std::string& id, bool has_override, double value) {
-	std::scoped_lock lock(g_mutex);
-	if (auto* st = FindSetting(g_state, id)) {
-		st->staged_has_override = has_override;
-		st->staged_value        = value;
-	}
-}
-
 bool StageStep(const std::string& id, int delta) {
 	if (delta == 0) return false;
 	std::scoped_lock lock(g_mutex);
@@ -2054,6 +2355,14 @@ bool StageStep(const std::string& id, int delta) {
 	g_state.last_action_message = "Staged " + st->label + " = " + FormatValue(*st, st->staged_has_override, st->staged_value) +
 	                              " (select Apply Changes to commit)";
 	return true;
+}
+
+void RestoreStaged(const std::string& id, bool has_override, double value) {
+	std::scoped_lock lock(g_mutex);
+	if (auto* st = FindSetting(g_state, id)) {
+		st->staged_has_override = has_override;
+		st->staged_value        = value;
+	}
 }
 
 bool ApplyStaged(std::string* message) {

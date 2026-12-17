@@ -35,7 +35,10 @@ KytyPS5 Native for AMD BC-250 Linux
   --install-gaming-mode      Install PS5 Gaming Mode (Gamescope DRM session; sudo)
   --setup-lossless DLL       Use your Lossless.dll for Lossless Scaling frame generation (only needed when
                              Lossless Scaling is not installed through Steam)
-  --setup-helix-dlss ZIP     Optional: build DLSS using the verified official HelixSR release
+  --setup-helix-dlss [ZIP]   Optional: build HLX DLSS (Vulkan + DX12) from official HelixSR (auto-download or ZIP)
+  --check-updates            Check GitHub for KytyPS5 Native BC-250 and HelixSR updates
+  --update                   Download, verify (SHA-256), and install the latest KytyPS5 AppImage
+  --update-helix             Download and install official HelixSR HLX FSR 4 (add --build-dlss for DLSS)
   --install-helper           Install/update only the GPU helper (sudo; --prepare-system includes it)
                              Optional --disable-zswap-shrinker changes system-wide swap policy.
                              --install-gaming-mode --allow-session-swap opts out of session swap protection.
@@ -106,6 +109,16 @@ HELP
         shift
         export KYTY_HLX_PROTON="${KYTY_HLX_PROTON:-$KYTYPS5_DATA_ROOT/upscalers/proton}"
         exec "$bundle_root/setup-helix-dlss.sh" "$@" ;;
+    --check-updates)
+        shift
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" check "$@" ;;
+    --update)
+        shift
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" update-kyty "$@" ;;
+    --update-helix)
+        shift
+        export KYTY_HLX_PROTON="${KYTY_HLX_PROTON:-$KYTYPS5_DATA_ROOT/upscalers/proton}"
+        exec "$bundle_root/bin/python3" -I "$bundle_root/updater.py" update-helix "$@" ;;
     --collect-report) shift; exec "$bundle_root/bin/python3" "$bundle_root/collect-report.py" "$@" ;;
     --verify)
         verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/kyty-beta-verify.XXXXXXXX")"
@@ -201,6 +214,20 @@ while true; do
 
     if [[ ! -f "$handoff_dir/handoff.json" ]]; then
         exit "$gui_rc"
+    fi
+
+    relaunch_target="$("$bundle_root/bin/python3" -I - "$handoff_dir/handoff.json" <<'PY'
+import json, sys
+from pathlib import Path
+req = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+if req.get('action') == 'relaunch' and req.get('target'):
+    print(req['target'])
+PY
+    )" || relaunch_target=""
+    if [[ -n "$relaunch_target" && -x "$relaunch_target" ]]; then
+        rm -rf -- "$handoff_dir"
+        trap - EXIT INT TERM
+        exec "$relaunch_target" "$@"
     fi
 
     log_file="$("$bundle_root/bin/python3" -I - "$handoff_dir" <<'PY'

@@ -59,10 +59,18 @@
  	return cfs;
  }
  
-@@ -140,7 +176,50 @@
+@@ -138,9 +174,58 @@
+ 	m_cacheBlocks.back().next = nullptr;
++	m_zstd_dctx = ZSTD_createDCtx();
+ }
  
  ZArchiveReader::~ZArchiveReader()
  {
++	if (m_zstd_dctx != nullptr)
++	{
++		ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(m_zstd_dctx));
++		m_zstd_dctx = nullptr;
++	}
 +#if defined(__linux__)
 +    if (m_payload_fd >= 0) ::close(m_payload_fd);
 +#endif
@@ -136,7 +144,7 @@
  	return bytesToRead;
  }
  
-@@ -273,12 +356,14 @@
+@@ -273,12 +362,14 @@
  	auto it = m_blockLookup.find(blockIndex);
  	if (it != m_blockLookup.end())
  	{
@@ -151,22 +159,7 @@
  	CacheBlock* newBlock = RecycleLRUBlock(blockIndex);
  	if (!LoadBlock(newBlock))
  	{
-@@ -174,6 +174,14 @@
- 	m_cacheBlocks.back().next = nullptr;
-+	m_zstd_dctx = ZSTD_createDCtx();
- }
- 
- ZArchiveReader::~ZArchiveReader()
- {
-+	if (m_zstd_dctx != nullptr)
-+	{
-+		ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(m_zstd_dctx));
-+		m_zstd_dctx = nullptr;
-+	}
- #if defined(__linux__)
-     if (m_payload_fd >= 0) ::close(m_payload_fd);
- #endif
-@@ -363,19 +448,24 @@
+@@ -363,19 +454,24 @@
  	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
  	{
  		// uncompressed block, read directly into cached block
@@ -196,7 +189,7 @@
  
 --- a/include/zarchive/zarchivereader.h
 +++ b/include/zarchive/zarchivereader.h
-@@ -80,6 +80,14 @@
+@@ -80,6 +80,15 @@
  	uint64_t m_compressedDataSize;
  	uint64_t m_blockCount;
  

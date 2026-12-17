@@ -24,6 +24,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,19 +47,23 @@ struct Write {
 struct CheatRecord {
     std::string name;
     bool enabled = false;
+    bool suppressed = false;
     std::vector<Write> writes;
     std::string app_ver;
+    std::vector<std::string> conflicts;
 };
 struct LiveCheat {
     CheatInfo info;
     uint64_t target = 0;
     uint8_t original = 0;
     uint8_t modified = 0;
+    std::vector<std::string> conflicts;
 };
 struct Plan {
     bool xml=false;
     std::vector<std::string> title_ids;
     bool strict_rva = false;
+    bool trainer_catalog = false;
     bool relocate_console_immediates = true;
     bool restart_only = false;
     uint64_t source_base = 0;
@@ -349,11 +354,43 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
 	plan->version  = root["version"].get<std::string>();
 	plan->process  = root["process"].get<std::string>();
 
+    // The local PPSA38500 catalog lacks source_base. Its offsets are RVAs.
+    // With the story trainer selected, require strict originals (including
+    // alignment padding) and overlap checks before any writes. Never search
+    // for the first occurrence of a one-byte original such as the O2 branch.
+    if (const char* trainer = std::getenv("KYTY_KEROSENE_PROBE_PATH");
+        trainer && *trainer && plan->title_id == "PPSA38500" && plan->version == "01.002.001" &&
+        plan->process == "eboot.bin" && plan->restart_only &&
+        root.value("verified_executable_sha256", "") == "f32c890c6adfd788ef3ec01035498dc3a3f4c6d4a93098e321091de68c078772") {
+        plan->trainer_catalog = true;
+        plan->strict_rva = true; // source_base defaults to zero
+    }
+
     for (const auto& mod: root["mods"]) {
         CheatRecord cheat;
         cheat.name = mod["name"].get<std::string>();
         cheat.enabled = mod.value("enabled", true);
-        if (cheat.enabled) plan->mod_names.push_back(cheat.name);
+        if (mod.contains("conflicts") && mod["conflicts"].is_array()) {
+            for (const auto& c: mod["conflicts"]) if (c.is_string()) cheat.conflicts.push_back(c.get<std::string>());
+        }
+        // Identical shared hooks are safe at startup because the plan deduplicates
+        // exact writes. Keep actual differing writes and alternative modes exclusive.
+        if (plan->title_id == "PPSA38500") {
+            const bool bloom = cheat.name.starts_with("No Bloom");
+            const bool flare = cheat.name.starts_with("No lens flare");
+            if (bloom || flare) std::erase_if(cheat.conflicts, [&](const std::string& n) {
+                return bloom ? n.starts_with("No lens flare") : n.starts_with("No Bloom");
+            });
+            const auto* up = std::getenv("KYTY_UPSCALER");
+            const auto* preset = std::getenv("KYTY_UPSCALE_PRESET");
+            if (cheat.enabled && up && std::string_view(up).starts_with("hlx_") && preset &&
+                std::string_view(preset) != "dynamic" &&
+                (cheat.name.starts_with("1080p") || cheat.name.starts_with("720p"))) {
+                std::printf("Game patch: %s ignored for this launch; fixed HLX preset owns resolution\n", cheat.name.c_str());
+                cheat.suppressed = true;
+            }
+        }
+        if (cheat.enabled && !cheat.suppressed) plan->mod_names.push_back(cheat.name);
         for (const auto& entry: mod["memory"]) {
             Write write;
             write.source_address = std::stoull(entry["offset"].get<std::string>(), nullptr, 16);
@@ -364,12 +401,20 @@ bool LoadPlan(const std::filesystem::path& path, Plan* plan, std::string* error)
             }
             // Several independent upstream patches intentionally share an identical hook.
             // Coalesce only exact duplicates; strict validation still rejects differing overlaps.
-            if (cheat.enabled && std::none_of(plan->writes.begin(), plan->writes.end(), [&](const Write& old) {
+            if (cheat.enabled && !cheat.suppressed && std::none_of(plan->writes.begin(), plan->writes.end(), [&](const Write& old) {
                     return old.source_address == write.source_address && old.off == write.off && old.on == write.on;
                 })) plan->writes.push_back(write);
             cheat.writes.push_back(std::move(write));
         }
         plan->cheats.push_back(std::move(cheat));
+    }
+    for (const auto& a: plan->cheats) if (a.enabled) {
+        for (const auto& b: plan->cheats) if (b.enabled && &a != &b) {
+            if (std::find(a.conflicts.begin(), a.conflicts.end(), b.name) != a.conflicts.end() ||
+                (plan->title_id == "PPSA38500" && a.name.starts_with("Weather fix") && b.name.starts_with("Weather fix"))) {
+                return Fail(error, "Conflicting patch selections: " + a.name + " / " + b.name);
+            }
+        }
     }
 	return true;
 }
@@ -691,6 +736,8 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 		for (auto& write: plan->writes) {
 			MoveConsoleAddresses(&write.on, program, &moved);
 		}
+        if (plan->trainer_catalog && moved.left != 0)
+            return Fail(error, "Offline trainer refused a patch with unresolved console addresses");
 		if (moved.moved != 0 || moved.left != 0) {
 			::printf("Game cheat: %u addresses of the console's layout in the patches' code moved to the game's here, %u left as "
 			         "written (they need the upper half of the address)\n",
@@ -724,8 +771,9 @@ void PublishCheats(const Plan& plan, const Program* program, uint64_t source_bas
     for (const auto& entry : plan.cheats) {
         LiveCheat c;
         c.info.name = entry.name;
+        c.conflicts = entry.conflicts;
         c.info.enabled = entry.enabled;
-        c.info.applied = entry.enabled && program != nullptr;
+        c.info.applied = entry.enabled && !entry.suppressed && program != nullptr;
         if (program != nullptr) {
             for (const auto& w : entry.writes) {
                 uint64_t target = w.target_address;
@@ -733,11 +781,20 @@ void PublishCheats(const Plan& plan, const Program* program, uint64_t source_bas
                     Translate(*program, source_base, w.source_address, &target);
                 }
                 if (target >= program->base_vaddr && target - program->base_vaddr < program->mapped_size) {
-                    ranges.push_back({target - program->base_vaddr, w.on.size(), entry.name, entry.enabled});
+                    ranges.push_back({target - program->base_vaddr, w.on.size(), entry.name, entry.enabled && !entry.suppressed});
                 }
             }
         }
-        if (program && !plan.restart_only && entry.writes.size() == 1) {
+        bool shares_write = false;
+        for (const auto& w: entry.writes) for (const auto& other: plan.cheats) {
+            if (&other == &entry) continue;
+            for (const auto& ow: other.writes) {
+                if (w.pattern.empty() && ow.pattern.empty() &&
+                    w.source_address < ow.source_address + ow.on.size() &&
+                    ow.source_address < w.source_address + w.on.size()) shares_write = true;
+            }
+        }
+        if (program && !entry.suppressed && !plan.restart_only && !shares_write && entry.writes.size() == 1) {
             const auto& w = entry.writes.front();
             uint64_t target = 0;
             Translate(*program, source_base, w.source_address, &target);
@@ -851,6 +908,16 @@ CheatToggleResult ToggleCheat(size_t index) {
         return {false, false, "No cheat at this position"};
     auto& c = g_live_cheats[index];
     const bool next = !c.info.enabled;
+    if (next) for (const auto& other: g_live_cheats) {
+        if (&other == &c || !other.info.enabled) continue;
+        const auto contains = [](const auto& names, const auto& name) {
+            return std::find(names.begin(), names.end(), name) != names.end();
+        };
+        if (contains(c.conflicts, other.info.name) || contains(other.conflicts, c.info.name) ||
+            (c.info.name.starts_with("Weather fix") && other.info.name.starts_with("Weather fix"))) {
+            return {false, false, "Disable conflicting patch first: " + other.info.name};
+        }
+    }
     bool changed_live = false;
     if (c.info.live) {
         // x86 instruction-byte replacement is atomic. Reject unexpected

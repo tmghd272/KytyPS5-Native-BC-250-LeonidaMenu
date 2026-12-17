@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -49,6 +50,7 @@ public:
 	// (VideoOutDriver::EopFlip) has just arrived. False when the GPU is shutting down: the flip is
 	// dropped (never shown).
 	bool SubmitEopFlipRequest(uint64_t request_id);
+	bool SubmitEopFlipAhead(uint32_t context);
 	// Host work that records into Kyty's current command buffer on the GPU thread, like a CPU flip's
 	// preparation (it does not wait behind the native pipeline): `record` runs there and returns a
 	// result, and `after` gets that result once the command buffer has completed. Used by VideoOut to
@@ -74,6 +76,13 @@ private:
 
 	friend struct GuestGpuSubmissionLifetimeTest;
 
+	struct FlipAhead {
+		uint32_t context;
+		std::chrono::steady_clock::time_point deadline;
+		std::binary_semaphore submitted {0};
+		bool copied = false; // published by the semaphore
+	};
+
 	struct Submission {
 		SubmissionType            type     = SubmissionType::Commands;
 		uint32_t                  queue_id = 0;
@@ -84,6 +93,7 @@ private:
 		bool                      started          = false;
 		bool                      blocked          = false;
 		uint64_t                  flip_request_id  = 0;           // FlipPreparation; EopFlip if reserved
+		std::shared_ptr<FlipAhead> flip_ahead;
 		int                       eop_flip[3]      = {};          // EopFlip: handle, index, mode
 		int64_t                   eop_flip_arg     = 0;
 		uint64_t                  flip_watermark   = UINT64_MAX;  // NextFlipRequestId() at submission

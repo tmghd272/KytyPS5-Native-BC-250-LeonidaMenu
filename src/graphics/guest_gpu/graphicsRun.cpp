@@ -185,6 +185,52 @@ bool GuestGpu::SubmitEopFlipRequest(uint64_t request_id) {
 	return true;
 }
 
+bool GuestGpu::SubmitEopFlipAhead(uint32_t context) {
+	if (IsGpuThread()) return false;
+	using Clock = std::chrono::steady_clock;
+	const auto start = Clock::now();
+	auto ahead = std::make_shared<FlipAhead>();
+	ahead->context = context;
+	ahead->deadline = start + std::chrono::milliseconds(8);
+	Submission submission;
+	submission.type = SubmissionType::EopFlip;
+	submission.flip_ahead = ahead;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		if (!m_accepting || m_drained) return false;
+		InsertAfterEopFlips(m_queues[0], std::move(submission));
+		m_submission_count++;
+		m_work_available.Signal();
+	}
+	const bool submitted = ahead->submitted.try_acquire_until(ahead->deadline);
+	const bool copied = submitted && ahead->copied;
+	const char* timing = std::getenv("KYTY_LOG_STREAMING_TIMING");
+	if (timing != nullptr && timing[0] == '1') {
+		const auto now = Clock::now();
+		const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+		static std::mutex stats_mutex;
+		std::lock_guard lock(stats_mutex);
+		static auto since = start;
+		static uint64_t count = 0, copies = 0, timeouts = 0;
+		static double sum = 0, longest = 0;
+		++count;
+		copies += copied;
+		timeouts += !submitted;
+		sum += ms;
+		longest = std::max(longest, ms);
+		const double seconds = std::chrono::duration<double>(now - since).count();
+		if (seconds >= 5) {
+			std::fprintf(stderr, "[flip-ahead] window=%.2fs attempts=%llu copies=%llu timeouts=%llu worker_wait avg=%.3fms max=%.3fms total=%.1fms/s\n",
+			             seconds, static_cast<unsigned long long>(count), static_cast<unsigned long long>(copies),
+			             static_cast<unsigned long long>(timeouts), sum / static_cast<double>(count), longest, sum / seconds);
+			since = now;
+			count = copies = timeouts = 0;
+			sum = longest = 0;
+		}
+	}
+	return copied;
+}
+
 void GuestGpu::InsertAfterEopFlips(std::deque<Submission>& queue, Submission&& submission) {
 	const auto position = std::find_if(queue.begin(), queue.end(),
 	                                   [](const Submission& s) { return s.type != SubmissionType::EopFlip; });
@@ -683,7 +729,14 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::EopFlip: {
-			if (submission.flip_request_id != 0) {
+			if (auto& ahead = submission.flip_ahead; ahead != nullptr) {
+				if (std::chrono::steady_clock::now() < ahead->deadline) {
+					auto& scheduler = m_renderer.GetCommandScheduler();
+					ahead->copied = m_renderer.GetVideoOut().PrepareFlipAhead(ahead->context, scheduler.Current());
+					if (ahead->copied) scheduler.Flush();
+				}
+				ahead->submitted.release();
+			} else if (submission.flip_request_id != 0) {
 				cp.EopFlipRequest(submission.flip_request_id);
 			} else {
 				cp.EopFlip(submission.eop_flip[0], submission.eop_flip[1], submission.eop_flip[2],
@@ -1072,8 +1125,26 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
 }
 
-void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
+void CommandProcessor::ProcessPssr(const Pssr::Request& request, const Pssr::Extension* ext) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	// What the title gave beyond the Request, once per kind of packet (nothing here forwards it; pssr.h).
+	static std::atomic<uint64_t> told {~0ull};
+	static std::atomic<int>      budget {16}; // (a title alternating kinds every frame is told 16 times)
+	const uint64_t kind = ext == nullptr ? 0ull
+	                                     : (static_cast<uint64_t>(ext->source) << 56u) |
+	                                           (static_cast<uint64_t>(ext->present & 0xffffu) << 32u) | ext->issues;
+	if (told.exchange(kind, std::memory_order_relaxed) != kind && budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+		std::fprintf(stderr,
+		             "pssr: packet v%d source %u present 0x%x issues 0x%x flags 0x%x render %ux%u%s\n",
+		             ext != nullptr ? 2 : 1, ext != nullptr ? ext->source : 0u, ext != nullptr ? ext->present : 0u,
+		             ext != nullptr ? ext->issues : 0u, request.flags, request.width, request.height,
+		             NativeGpu::PrimaryRendering() ? " (native GPU: the translator handles it)" : "");
+	}
+	// The BC-250 native path ran this DCB on the GPU, PSSR packet included (nativePm4.cpp, NativeUpscaler::PssrPacket):
+	// running it here too would read Kyty's texture cache copies of images the GPU wrote and render the frame twice.
+	if (NativeGpu::PrimaryRendering()) {
+		return;
+	}
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 

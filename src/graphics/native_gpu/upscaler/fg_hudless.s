@@ -4,16 +4,16 @@
 // With no UI that is sRGB(scene), computed here with the same instructions and constants, then packed as the display
 // buffer holds it (A2B10G10R10: R in bits 0-9, alpha 3) into a linear buffer. FidelityFX interpolates this frame and
 // takes the UI from the real one where they differ (currentBackBuffer_HUDLess).
-// When Table +0x3c is non-zero (KYTY_FRAMEGEN_WORKING_HEIGHT < display height), samples directly at working resolution
+// When Table +0x3c is non-zero (FG height < source height), samples directly at working resolution
 // with bilinear clamp-to-edge S# (+0x40) and {1/dst_w, 1/dst_h} (+0x50), matching Vulkan's linear blit while cutting
-// HUD-less GTT bandwidth by 3-6x and avoiding the presenter's full-size staging image + blit.
+// HUD-less GTT bandwidth and avoiding the presenter's full-size staging image + blit.
 // wave64, one 64-lane group per 8x8 tile, 1-D local id in v0.
 // user SGPRs: s[0:1] table {scene T# 8 dw, out V# 4 dw, flags 4 dw, S# 4 dw, inv_size 2 dw}, s2 width, s3 height,
 // s4 pitch (elements); s5 TGID_X, s6 TGID_Y. 16 VGPRs.
-// Table +0x30: mirror_x, +0x34: already encoded, +0x38: 8-bit display (RGBA8), +0x3c: bilinear downsample.
+// Table +0x30: mirror_x, +0x34: already encoded, +0x38: 8-bit display (RGBA8), +0x3c: 0=load, 1=bilinear downsample, 2=raw 32_UINT RGBA8 copy.
   s_load_dwordx8 s[8:15], s[0:1], 0x0
   s_load_dwordx4 s[16:19], s[0:1], 0x20
-  s_load_dwordx4 s[28:31], s[0:1], 0x30   // s28=mirror_x, s29=encoded, s30=rgba8, s31=downsample
+  s_load_dwordx4 s[28:31], s[0:1], 0x30   // s28=mirror_x, s29=encoded, s30=rgba8, s31=mode
   s_load_dwordx4 s[32:35], s[0:1], 0x40   // bilinear clamp-to-edge S#
   s_load_dwordx2 s[36:37], s[0:1], 0x50   // {1.0f / dst_w, 1.0f / dst_h}
   v_and_b32 v1, 7, v0
@@ -34,6 +34,14 @@
   s_sub_u32 s26, s2, 1
   v_sub_nc_u32 v1, s26, v1                // scene x = width - 1 - display x (v3 remains the display index)
 .Lload_scene:
+  s_cmp_eq_u32 s31, 2
+  s_cbranch_scc0 .Lload_not_raw
+  // Fast bit-exact path for 1:1 already-encoded RGBA8 (32_UINT T#): preserve RGB bytes, force alpha 0xff.
+  image_load v7, v[1:2], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+  s_waitcnt vmcnt(0)
+  v_or_b32 v7, 0xff000000, v7
+  s_branch .Lstore
+.Lload_not_raw:
   s_cmp_eq_u32 s31, 0
   s_cbranch_scc0 .Lsample_scene
   image_load v[4:6], v[1:2], s[8:15] dmask:0x7 dim:SQ_RSRC_IMG_2D unorm

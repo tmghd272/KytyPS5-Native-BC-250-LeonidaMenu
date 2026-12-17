@@ -1,0 +1,31 @@
+--- beta/launcher/src/KytyPS5.Launcher/AudioEngine.cs
++++ beta/launcher/src/KytyPS5.Launcher/AudioEngine.cs
+@@ -53,13 +53,19 @@ internal sealed class AudioEngine : IDisposable
+         }
+     }
+ 
++    private static bool IsGameMusic(string? path) => path is not null && path.EndsWith(".at9", StringComparison.OrdinalIgnoreCase);
++
+     public async Task SelectMusicAsync(string? source)
+     {
+         int generation;
+         CancellationTokenSource selection;
++        bool sequential;
+         lock (_sync)
+         {
+             if (_disposed || _selected == source && (_prepared is not null || _selectionStop is not null || source is null)) return;
++            // Switching between games' own music: the old track starts fading out right away and the next one begins after it.
++            sequential = source is not null && (IsGameMusic(source) || IsGameMusic(_selected));
++            if (sequential) _mixer.StopMusic(500);
+             _selectionStop?.Cancel();
+             selection = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token); _selectionStop = selection;
+             generation = ++_generation; _selected = source; _prepared = null;
+@@ -80,7 +86,7 @@ internal sealed class AudioEngine : IDisposable
+                 {
+                     if (_disposed || generation != _generation) return;
+                     _prepared = prepared;
+-                    _mixer.ChangeMusic(next); next = null; _musicStatus = "Music ready";
++                    _mixer.ChangeMusic(next, sequential); next = null; _musicStatus = "Music ready";
+                 }
+             }
+             finally { next?.Dispose(); }

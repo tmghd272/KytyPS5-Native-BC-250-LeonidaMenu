@@ -27,10 +27,19 @@
 #include "loader/graphicsSettings.h"
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 #include "loader/astroTiming.h" // ASTRO BOT 01.018 elapsed-time fix (KYTY_ASTRO_DECOUPLE=1)
+#include "loader/gtaRenderScaleProbe.h"
+#include "loader/gtaPssrInstall.h"
 #endif
 #include "loader/guestInstructionPatcher.h"
 #include "loader/jit.h"
 #include "loader/symbolDatabase.h"
+#include "loader/systemContent.h"
+#include "loader/basicMenuOverlay.h"
+#include "loader/keroseneProbe.h"
+#include "loader/trainerPhone.h"
+#if defined(__linux__)
+#include <xxhash.h>
+#endif
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -725,20 +734,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		return true;
 	}
 
-	// A general-protection SIGSEGV (Linux reports the vector) has no fault address or access type,
-	// so none of the page-fault layers below can claim it; it still gets the guest report.
-	const bool general_protection =
-	    info->type == Common::HostException::ExceptionType::AccessViolation &&
-	    info->trap_number == 13;
-
-	// `int 0x41` (cd 41) is how the PS5 titles seen so far (RAGE) raise a fatal assert. User mode
-	// reaches the kernel-only vector as #GP with error code (0x41 << 3) | 2 = 0x20a.
-	const bool guest_int41 = general_protection && IsReadableRange(info->exception_address, 2) &&
-	                         reinterpret_cast<const uint8_t*>(info->exception_address)[0] == 0xcd &&
-	                         reinterpret_cast<const uint8_t*>(info->exception_address)[1] == 0x41;
-
-	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
-	    !general_protection) {
+	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;
@@ -785,18 +781,6 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		}
 		std::printf("--- Guest fault context ---\n");
 		std::printf("thread: %s\n", thread_name);
-		if (info->trap_number >= 0) {
-			std::printf("trap: %" PRId64 "%s, error code 0x%" PRIx64 "\n", info->trap_number,
-			            info->trap_number == 14   ? " (page fault)"
-			            : info->trap_number == 13 ? " (general protection)"
-			                                      : "",
-			            info->error_code);
-		}
-		if (guest_int41) {
-			std::printf("guest fatal assert (int 0x41) at pc 0x%016" PRIx64
-			            ": the title stopped itself; this is not an emulator memory fault\n",
-			            info->exception_address);
-		}
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -819,25 +803,6 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
 			std::printf("\n");
-		}
-		// Guest return addresses along the rbp chain. Lock-free on purpose (FindProgramByAddr takes
-		// the linker mutex): only the main program is named, as eboot+<ELF vaddr>.
-		{
-			void*       guest_frames[32];
-			const int   depth        = WalkGuestStack(info->rbp, info->rsp, guest_frames,
-			                                          static_cast<int>(std::size(guest_frames)));
-			const auto* main_program = g_tls_main_program;
-			std::printf("guest frames (rbp chain, %d):\n", depth);
-			for (int i = 0; i < depth; i++) {
-				const auto addr = reinterpret_cast<uint64_t>(guest_frames[i]);
-				if (main_program != nullptr && addr >= main_program->base_vaddr &&
-				    addr < main_program->base_vaddr + main_program->base_size_aligned) {
-					std::printf("  [%2d] %016" PRIx64 " eboot+0x%" PRIx64 "\n", i, addr,
-					            addr - main_program->base_vaddr);
-				} else {
-					std::printf("  [%2d] %016" PRIx64 "\n", i, addr);
-				}
-			}
 		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		// Host frames as module+offset, so a crash in emulator code can be symbolized afterwards
@@ -1558,12 +1523,253 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 			EXIT("Failed to apply game cheat\n");
 		}
 	}
+#if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__) && defined(__x86_64__)
+	if (!GtaPssr::Install(m_programs.empty() ? nullptr : m_programs.front())) {
+		EXIT("Selective PSSR prerequisites failed\n");
+	}
+	GtaRenderScaleProbe::Install(m_programs.empty() ? nullptr : m_programs.front());
+#endif
 	GraphicsSettings::Initialize(m_programs.empty() ? nullptr : m_programs.front(), render_preset_path);
+	// KYTY_LEONIDA_HOST_LOADER=<path to LeonidaLoader_*.elf>: experiment, maps and relocates the real loader (a plain ELF) and reports
+	// how its imports resolve. It is not started.
+	if (const char* host_loader = std::getenv("KYTY_LEONIDA_HOST_LOADER"); host_loader != nullptr && host_loader[0] != '\0') {
+		ModMenu::HostStandardElf(host_loader, Symbols());
+	}
 	ModMenu::Install(m_programs.empty() ? nullptr : m_programs.front(), Symbols());
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
 	}
+
+
+#if defined(__linux__)
+    // Exclusive selection, even for direct core launches outside the selector.
+    const char* path = std::getenv("KYTY_KEROSENE_PROBE_PATH");
+    const char* basic_path = std::getenv("KYTY_EXPERIMENTAL_BASIC_MENU_PRX");
+    const bool both = path && *path && basic_path && *basic_path;
+    if (both) std::printf("Offline trainer: competing hooks refused\n");
+    if (path && *path && !both) {
+        auto* main = m_programs.empty() ? nullptr : m_programs.front();
+        std::string title, version;
+        const bool compatible = main && main->mapped_size >= 0xe7c54e8 &&
+            SystemContentParamSfoGetString("TITLE_ID", &title) &&
+            SystemContentParamSfoGetString("APP_VER", &version) &&
+            title == "PPSA38500" && version == "01.002.001" &&
+            main->file_name.filename() == "eboot.bin" &&
+
+
+
+
+            !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled();
+        if (compatible) {
+            uint64_t text_size=0, text_offset=0;
+            const auto* h=main->elf->GetEhdr();
+            const auto* ph=main->elf->GetPhdr();
+            if(h&&ph)for(uint32_t i=0;i<h->e_phnum;++i)
+                if(ph[i].p_type==PT_LOAD && (ph[i].p_flags&1) && ph[i].p_vaddr==0) { text_size=ph[i].p_filesz; text_offset=ph[i].p_offset; }
+            // Hash original file-backed executable bytes, not patched guest memory.
+            // Stream only on opt-in, using the existing SELF/ELF reader.
+            bool exact = text_size == 0x8f692dc;
+            if (exact) {
+                auto hash = std::unique_ptr<XXH64_state_t, decltype(&XXH64_freeState)>(
+                    XXH64_createState(), &XXH64_freeState);
+                exact = hash && XXH64_reset(hash.get(), 0) == XXH_OK;
+                std::vector<uint8_t> buf(1u << 20);
+                for (uint64_t offset = 0; exact && offset < text_size; offset += buf.size()) {
+                    auto n = std::min<uint64_t>(text_size - offset, buf.size());
+                    main->elf->LoadSegment(reinterpret_cast<uint64_t>(buf.data()), text_offset + offset, n);
+                    exact = XXH64_update(hash.get(), buf.data(), n) == XXH_OK;
+                }
+                exact = exact && XXH64_digest(hash.get()) == 0xcfaba91b54f1c88dULL;
+            }
+            unsigned blocked = 0;
+            const auto cheats = GamePatch::ListCheats();
+            for (const auto& range: GamePatch::AppliedRanges()) {
+                const bool live = std::any_of(cheats.begin(), cheats.end(), [&](const auto& item) {
+                    return item.live && item.name == range.mod_name;
+                });
+                if (range.enabled || live)
+                    blocked |= KeroseneProbe::Conflict(range.rva, range.size, range.mod_name);
+            }
+            static uint64_t oxygen_address = 0;
+            oxygen_address = main->base_vaddr + 0x248edb4;
+            struct OriginalImage { Elf64* elf; uint64_t base, offset, size; };
+            OriginalImage original {main->elf.get(), main->base_vaddr, text_offset, text_size};
+            const int rc = !exact ? -15 : KeroseneProbe::Install(
+                path, main->base_vaddr, text_size, []() -> void* { return TlsMainGetAddr(); },
+                [] { return !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled(); },
+                [](bool on) {
+                    return KeroseneProbe::ToggleScuba(*reinterpret_cast<uint8_t*>(oxygen_address), on, [] {
+                        return Common::VirtualMemory::FlushInstructionCache(oxygen_address, 1);
+                    });
+                }, blocked, [](bool start) {
+                    return TrainerPhone::sequence.command(start, [] {
+                        return !Config::IsNetworkConnected() && !Config::PsnEmulationEnabled();
+                    }, TrainerPhone::Millis());
+                }, [](void* ctx, uint64_t addr, void* out, size_t n) {
+                    auto& image = *static_cast<OriginalImage*>(ctx);
+                    if (!out || addr < image.base || addr - image.base > image.size ||
+                        n > image.size - (addr - image.base)) return -1;
+                    image.elf->LoadSegment(reinterpret_cast<uint64_t>(out),
+                                           image.offset + addr - image.base, n);
+                    return 0;
+                }, &original);
+            std::printf("Kerosene probe: install result %d\n",rc);
+            if(rc==-99) EXIT("Kerosene probe could not restore original script bytes\n");
+        }else std::printf("Kerosene probe: refused (exact offline game required)\n");
+    }
+
+    // Explicit, local, offline experiment. Do not autoload arbitrary modules or scan directories.
+    // The test launcher verifies the original release SHA-256 before supplying this path.
+    if (const char* requested = both ? nullptr : basic_path;
+        requested != nullptr && *requested != '\0') {
+        std::string title, version;
+        const auto* start = std::getenv("KYTY_EXPERIMENTAL_BASIC_MENU_START");
+        const auto plugin_path = std::filesystem::path(requested);
+        auto* main = m_programs.empty() ? nullptr : m_programs.front();
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(plugin_path, ec);
+        const bool compatible = main && main->base_size > 0x6aad968 &&
+            SystemContentParamSfoGetString("TITLE_ID", &title) &&
+            SystemContentParamSfoGetString("APP_VER", &version) &&
+            title == "PPSA38500" && version == "01.002.001" &&
+            main->file_name.filename() == "eboot.bin" &&
+            ReadFromElf(main, main->base_vaddr + 0x10000) == 0x097401a83041b00full &&
+            ReadFromElf(main, main->base_vaddr + 0x6aad960) == 0xffb80723ed76158bull &&
+            ReadFromElf(main, main->base_vaddr + 0x50f36d2) == 0xc12ef8c5c957f0c5ull &&
+            ReadFromElf(main, main->base_vaddr + 0xa727e9) == 0x0001f486107ac1c4ull;
+        if (!compatible || Config::IsNetworkConnected() || Config::PsnEmulationEnabled() ||
+            !plugin_path.is_absolute() || plugin_path.filename() != "BasicMenu.prx" ||
+            ec || size != 221265) {
+            std::printf("BasicMenu: refused (exact game, offline mode and original release required)\n");
+        } else {
+            auto* plugin = LoadProgram(plugin_path);
+            if (!plugin->elf->IsShared() || !plugin->dynamic_info ||
+                !plugin->dynamic_info->init_vaddr ||
+                plugin->dynamic_info->init_vaddr >= plugin->base_size) {
+                std::printf("BasicMenu: rejected invalid shared module entry\n");
+                UnloadProgram(plugin);
+            } else {
+                size_t unresolved = 0, imports = 0;
+                ForEachRelocation(plugin, [&](Elf64_Rela* r, uint32_t, bool) {
+                    const auto type = r->GetType();
+                    if (type == R_X86_64_RELATIVE || type == R_X86_64_DTPMOD64) return;
+                    ++imports;
+                    const auto ri = GetRelocationInfo(r, plugin);
+                    if (!ri.resolved) {
+                        ++unresolved;
+                        std::printf("BasicMenu: unresolved %s\n", ri.name.c_str());
+                    }
+                });
+                std::printf("BasicMenu: preflight %zu symbol relocations, %zu unresolved\n", imports, unresolved);
+                if (unresolved || !start || std::strcmp(start, "1") != 0) {
+                    std::printf("BasicMenu: not started (audit only or unresolved imports)\n");
+                    UnloadProgram(plugin);
+                } else {
+                    RelocateProgram(plugin);
+                    // Exact release v1.1: original Overlay::Poll begins at RVA 0xaff0,
+                    // Snapshot is at RVA 0x51598. Replace Poll only, before module_start.
+                    // It runs on the trainer's own thread, after Menu::Tick/Publish.
+                    // The stock PS5 check compares the extent returned by virtual-query,
+                    // not the file size. Kyty may include a dynlib or TLS reservation.
+                    // Measure the exact same named, committed eboot ranges, then verify
+                    // the original four relocated function pointers before adapting
+                    // the size constant. Never force Ready() or bypass the PSN gate.
+                    using Libs::LibKernel::Memory::VirtualQueryInfo;
+                    using Libs::LibKernel::Memory::KernelVirtualQuery;
+                    uint64_t lo = 0, hi = 0, cursor = 0;
+                    for (int i = 0; i < 8192; ++i) {
+                        VirtualQueryInfo q{};
+                        if (KernelVirtualQuery(reinterpret_cast<const void*>(cursor),1,&q,sizeof(q)) < 0 ||
+                            q.end <= cursor || q.end <= q.start) break;
+                        if (q.is_committed && std::strstr(q.name,"eboot")) {
+                            if (!lo) lo=q.start;
+                            hi=q.end;
+                        }
+                        cursor=q.end;
+                    }
+                    const uint64_t measured = hi > lo ? hi-lo : 0;
+                    constexpr uint64_t table_rva = 0x9ece1d0;
+                    constexpr std::array<uint64_t,4> function_rvas{0x53775c0,0x5377ac0,0x5377d50,0x53780c0};
+                    constexpr std::array<size_t,4> slots{2,3,4,6};
+                    VirtualQueryInfo table_info{};
+                    const uint64_t table_addr=main->base_vaddr+table_rva;
+                    bool table_ok=main->base_size>table_rva+128 &&
+                        KernelVirtualQuery(reinterpret_cast<const void*>(table_addr),0,&table_info,sizeof(table_info))==0 &&
+                        table_info.is_committed && (table_info.protection&1) &&
+                        table_info.start<=table_addr && table_info.end>=table_addr+128;
+                    if (table_ok) {
+                        for (size_t i=0;i<slots.size();++i) {
+                            uint64_t ptr=0;
+                            std::memcpy(&ptr,reinterpret_cast<const void*>(table_addr+slots[i]*8),8);
+                            const auto expected=main->base_vaddr+function_rvas[i];
+                            std::printf("BasicMenu: table[%zu]=%llx expected=%llx\n",slots[i],
+                                static_cast<unsigned long long>(ptr),static_cast<unsigned long long>(expected));
+                            table_ok=table_ok && ptr==expected;
+                        }
+                    }
+                    std::printf("BasicMenu: eboot base=%llx named range=%llx-%llx size=%llx mapped=%llx table=%s\n",
+                        static_cast<unsigned long long>(main->base_vaddr),static_cast<unsigned long long>(lo),
+                        static_cast<unsigned long long>(hi),static_cast<unsigned long long>(measured),
+                        static_cast<unsigned long long>(main->mapped_size),table_ok?"verified":"mismatch");
+                    // Preserve the comparison and all following checks; only normalize
+                    // the expected extent when the actual validated emulator range differs.
+                    constexpr uint8_t expected_cmp[]{0x48,0x81,0xfe,0x00,0x80,0x7c,0x0e,0x75,0x59};
+                    auto* cmp=reinterpret_cast<uint8_t*>(plugin->base_vaddr+0xf5);
+                    const bool map_ok=lo==main->base_vaddr && measured>=0xe7c8000 &&
+                        measured<=main->mapped_size+0x4000 && measured<=0x7fffffff &&
+                        std::memcmp(cmp,expected_cmp,sizeof(expected_cmp))==0;
+                    if (map_ok && table_ok) {
+                        const uint32_t extent=static_cast<uint32_t>(measured);
+                        std::memcpy(cmp+3,&extent,sizeof(extent));
+                        Common::VirtualMemory::FlushInstructionCache(plugin->base_vaddr+0xf5,7);
+                        std::printf("BasicMenu: verified image extent adapted, original version/NP gates retained\n");
+                    } else {
+                        std::printf("BasicMenu: image validation mismatch; original lock retained\n");
+                    }
+                    // The v1.1 vehicle God Mode loop calls a ped-only health function
+                    // with a vehicle handle. Two observed crashes returned to RVA 0x19ff.
+                    // Leave the preceding vehicle repair call and all player health paths intact.
+                    constexpr uint64_t vehicle_health_rva = 0x19eb;
+                    constexpr uint8_t expected_vehicle_health[] = {
+                        0xb8,0xb0,0xc3,0xf0,0x04,0x48,0x03,0x05,0xd1,0xa6,
+                        0x02,0x00,0x8b,0xbb,0x9c,0x00,0x00,0x00,0xff,0xd0};
+                    auto* vehicle_health = reinterpret_cast<uint8_t*>(plugin->base_vaddr + vehicle_health_rva);
+                    const bool vehicle_health_ok =
+                        plugin->base_size >= vehicle_health_rva + sizeof(expected_vehicle_health) &&
+                        std::memcmp(vehicle_health, expected_vehicle_health, sizeof(expected_vehicle_health)) == 0;
+                    constexpr uint64_t poll_rva = 0xaff0, snapshot_rva = 0x51598;
+                    constexpr uint8_t expected[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48};
+                    auto* poll = reinterpret_cast<uint8_t*>(plugin->base_vaddr + poll_rva);
+                    if (!vehicle_health_ok || plugin->base_size < snapshot_rva + sizeof(BasicMenuOverlay::Snapshot) ||
+                        std::memcmp(poll, expected, sizeof(expected)) != 0) {
+                        std::printf("BasicMenu: overlay or vehicle repair ABI mismatch; not started\n");
+                        UnloadProgram(plugin);
+                    } else {
+                        // NOP only the exact indirect CALL. All other code stays original.
+                        vehicle_health[18] = 0x90;
+                        vehicle_health[19] = 0x90;
+                        EXIT_IF(!Common::VirtualMemory::FlushInstructionCache(plugin->base_vaddr + vehicle_health_rva + 18, 2));
+                        std::printf("BasicMenu: vehicle God Mode uses repair only (ped health call suppressed)\n");
+                        // movabs rax, address; jmp rax. No original framebuffer
+                        // drawing, no change to Menu::Tick or action handlers.
+                        uint8_t bridge[12] = {0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xe0};
+                        const auto entry = reinterpret_cast<uint64_t>(&BasicMenuOverlay::Publish);
+                        std::memcpy(bridge+2,&entry,sizeof(entry));
+                        std::memcpy(poll,bridge,sizeof(bridge));
+                        EXIT_IF(!Common::VirtualMemory::FlushInstructionCache(plugin->base_vaddr+poll_rva,sizeof(bridge)));
+                        BasicMenuOverlay::address.store(plugin->base_vaddr+snapshot_rva,std::memory_order_release);
+                        std::printf("BasicMenu: native overlay bridge installed\n");
+                        plugin->load_count = 1;
+                        const int rc = StartModule(plugin, 0, nullptr, nullptr);
+                        std::printf("BasicMenu: module_start returned %d\n", rc);
+                    }
+                }
+            }
+        }
+        std::fflush(stdout);
+    }
+#endif
 
 	LOGF_COLOR(Log::Color::BrightYellow, "---\n--- Execute: %s\n---\n", "Main");
 

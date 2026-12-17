@@ -29,7 +29,8 @@ enum class Wait : uint64_t {
 
 enum class Event : uint64_t {
 	Enqueue = 1, RewindStop, RewindSeen, Fragment, Translate, Append, Handoff, Tracker,
-	Calibration, Flip, Thread, ThreadCpu, ThreadWait, Unobserved, ClockConfig, Preparation, EopFlip
+	Calibration, Flip, Thread, ThreadCpu, ThreadWait, Unobserved, ClockConfig, Preparation, EopFlip,
+	PadSample, FrameBoundary, Present, FgGpu, DynamicTick, PresentSubmit
 };
 
 #if defined(__linux__)

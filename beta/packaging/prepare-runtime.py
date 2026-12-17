@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Create only beta-owned writable state; rebind exact-SHA manual profiles on this host."""
-import fcntl, hashlib, json, os, re, shutil, struct, sys, tempfile, zipfile
+import fcntl, hashlib, json, os, re, shutil, struct, sys, tempfile, time, zipfile
 from pathlib import Path
 
 bundle = Path(os.environ['KYTYPS5_BUNDLE_ROOT'])
@@ -132,14 +132,22 @@ def initialize():
         (data / name).mkdir(parents=True, exist_ok=True)
     helper = data / 'upscalers/helper'
     sync_bundled_directory(bundle / 'upscalers/helper', helper)
+    helper_khl2_src = bundle / 'upscalers/helper-khl2'
+    helper_khl2 = data / 'upscalers/helper-khl2'
+    if helper_khl2_src.is_dir():
+        sync_bundled_directory(helper_khl2_src, helper_khl2)
     proton = Path(os.environ.get('KYTY_HLX_PROTON') or data / 'upscalers/proton')
     if (proton / 'bin/wine').is_file():
+        helper_dirs = [helper] + ([helper_khl2] if helper_khl2.is_dir() else [])
         for name, engine in (('d3d12.dll', 'vkd3d-proton'), ('d3d12core.dll', 'vkd3d-proton'), ('dxgi.dll', 'dxvk')):
             source = proton / 'lib/wine' / engine / 'x86_64-windows' / name
-            target = helper / name
-            if source.is_file() and not target.exists():
-                try: target.symlink_to(source.resolve())
-                except FileExistsError: pass
+            if source.is_file():
+                resolved = source.resolve()
+                for target_dir in helper_dirs:
+                    target = target_dir / name
+                    if not target.exists():
+                        try: target.symlink_to(resolved)
+                        except FileExistsError: pass
 
 
 HELIX_RELEASE = 'HelixSR-3.4.1'
@@ -148,6 +156,42 @@ HELIX_MEMBERS = {'HLX-FSR4/amd_fidelityfx_upscaler_dx12.dll': 'dlls/hlx/amd_fide
                  'HLX-FSR4/HLX-FSR4-built.txt': 'dlls/hlx/HLX-FSR4-built.txt',
                  'LICENSE': 'HelixSR-LICENSE', 'SOURCE.md': 'HelixSR-SOURCE.md',
                  'THIRD_PARTY_NOTICES.md': 'HelixSR-THIRD_PARTY_NOTICES.md'}
+# HLX FSR 4 Full (KYTY_UPSCALER=hlx_fsr4_full, opt-in): HelixSR's full FSR 4.1.2 network, one D3D12 DLL for every RDNA
+# card, and the hlx_fsr4.ini (DeepReuse) it reads next to itself. Optional: a release without them imports as before
+# and Full is not offered (the selector and Kyty fall back to HLX FSR 4). The release's ini goes in only when there is
+# none, so a player's edits are kept; its copy is kept as hlx_fsr4.ini.release.
+HELIX_FULL_DIR = 'helixsr-scaler/OptiScaler/custom/HLX FSR 4 Full/ffx/'
+HELIX_FULL_DLL = (HELIX_FULL_DIR + 'amd_fidelityfx_upscaler_dx12.dll', 'dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll')
+HELIX_FULL_INI = (HELIX_FULL_DIR + 'hlx_fsr4.ini', 'dlls/hlx-full/hlx_fsr4.ini')
+
+
+def import_hlx_full(release, prefix, up):
+    """HLX FSR 4 Full from an open HelixSR ZIP (`prefix`: its top folder), when it is there. Never raises for a
+    release without it; the caller holds the install lock."""
+    names = set(release.namelist())
+    src, dest = HELIX_FULL_DLL
+    if f'{prefix}/{src}' not in names:
+        print('HLX FSR 4 Full is not in this HelixSR release; HLX FSR 4 stays the FSR 4 choice.')
+        return False
+    target = up / dest
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        staged = Path(tmp) / target.name
+        with release.open(f'{prefix}/{src}') as s, staged.open('wb') as out:
+            shutil.copyfileobj(s, out)
+        staged.replace(target)
+        ini_src, ini_dest = HELIX_FULL_INI
+        if f'{prefix}/{ini_src}' in names:
+            data_ini = release.read(f'{prefix}/{ini_src}')
+            shipped = (up / ini_dest).with_name('hlx_fsr4.ini.release')
+            staged_ini = Path(tmp) / 'hlx_fsr4.ini.release'
+            staged_ini.write_bytes(data_ini)
+            staged_ini.replace(shipped)
+            if not (up / ini_dest).exists():
+                (Path(tmp) / 'hlx_fsr4.ini').write_bytes(data_ini)
+                (Path(tmp) / 'hlx_fsr4.ini').replace(up / ini_dest)
+    print(f'Imported HLX FSR 4 Full into {target.parent}')
+    return True
 
 
 def import_hlx_fsr4(archive):
@@ -170,6 +214,9 @@ def import_hlx_fsr4(archive):
                     target = up / dest
                     target.parent.mkdir(parents=True, exist_ok=True)
                     (Path(tmp) / target.name).replace(target)
+                try: import_hlx_full(release, HELIX_RELEASE, up)
+                except (OSError, KeyError, zipfile.BadZipFile) as error:  # (HLX FSR 4 is in place: Full only is left out)
+                    print(f'HLX FSR 4 Full not imported ({error}); HLX FSR 4 stays the FSR 4 choice.')
         print(f'Imported HLX FSR 4 into {up}')
 
 def gta_profile(scan):
@@ -410,8 +457,124 @@ def zswap_policy(title_id, game_path=''):
             pass
     print(result)
 
+def hlx_helper_running():
+    """Any HLX helper (hlx_server.exe) alive: HelixSR reads and writes its skip list from it."""
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit(): continue
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                if b'hlx_server.exe' in f.read(4096).lower(): return True
+        except OSError: pass
+    return False
+
+
+def hlx_skip_guard(home, guard=None, now=None, retry=None):
+    """HLX FSR 4's skip list (HelixSR 3.4.1 HLX_FSR_skip.txt next to its DLL; a line "tier <n> d3d12core <bytes>" for
+    each shader set it leaves out because the game ended while that set was built; <bytes> the size of the
+    d3d12core.dll it ran on). The same rules as kytyps5-run.sh hlx_skip_guard: the d3d12core.dll is the one Wine loads
+    first, next to the helper (helper/, linked from Proton above), else the prefix's system32 copy; a dangling link
+    counts as none. With KYTY_HLX_SKIP_GUARD=1 lines for another d3d12core.dll are dropped after a copy to
+    HLX_FSR_skip.txt.bak-<date>[-n] (every backup kept: none removed or overwritten); lines for the current one and of
+    another form stay; nothing changes while an HLX helper runs. A list left afterwards is named on stderr.
+    With KYTY_HLX_SKIP_RETRY=1, retry a same-runtime tier once. Remember attempts in HLX_FSR_skip.kyty; clear
+    an attempt when the most recent load reports that tier active, or d3d12core changes. Keep at most 32 attempts.
+    Returns the backup's path, or None."""
+    home = Path(home)
+    skip = home / 'dlls/hlx/HLX_FSR_skip.txt'
+    note = skip.with_name('HLX_FSR_skip.kyty')
+    guard = os.environ.get('KYTY_HLX_SKIP_GUARD') if guard is None else guard
+    retry = os.environ.get('KYTY_HLX_SKIP_RETRY') if retry is None else retry
+    if not skip.is_file() and not (retry == '1' and note.is_file()): return None
+    current = None
+    for dll in (home / 'helper/d3d12core.dll', home / 'wine-prefix/drive_c/windows/system32/d3d12core.dll'):
+        try: current = dll.stat().st_size; break
+        except OSError: pass
+    def read(path=skip):
+        with path.open(encoding='utf-8', errors='replace') as f: return f.read(1 << 16).splitlines()
+    def entry(line):  # (tier, d3d12core bytes), or None for a line of another form
+        p = line.split()
+        return (int(p[1]), int(p[3])) if len(p) == 4 and p[0] == 'tier' and p[2] == 'd3d12core' and p[1].isdigit() and p[3].isdigit() else None
+    bak = None
+    try:
+        lines = read() if skip.is_file() else []
+        stale = [l for l in lines if entry(l) and current is not None and entry(l)[1] != current] if guard == '1' else []
+        fresh = []
+        tried = None
+        if retry == '1' and current is not None:
+            try: tried = {e for e in map(entry, read(note)) if e and e[1] == current}
+            except FileNotFoundError: tried = set()
+            # A last-load success retires that tier's retry note; do not infer success from older loads.
+            try:
+                with (skip.parent / 'HLX_FSR.log').open('rb') as f:
+                    f.seek(0, 2); f.seek(max(0, f.tell() - (1 << 16)))
+                    log = f.read().decode('utf-8', 'replace')
+                marker = log.rfind('HLX-FSR-4 loaded')
+                if marker >= 0:
+                    log = log[marker:]
+                    at = log.rfind('own runtime active: ')
+                    if at >= 0:
+                        t = log[at:].split('\n', 1)[0].partition('(tier ')[2].partition(')')[0]
+                        if t.isdigit(): tried.discard((int(t), current))
+            except OSError: pass
+            # At the cap, leave other tiers alone rather than repeatedly retrying unrecorded tiers.
+            mine = {entry(l) for l in lines if entry(l) and entry(l)[1] == current}
+            candidates = set(sorted(mine - tried)[:max(0, 32-len(tried))])
+            fresh = [l for l in lines if entry(l) in candidates]
+            kept = sorted(t for t, _ in mine & tried)
+            if kept:
+                print(f'[Kyty launcher] HLX FSR 4 skip list: tier {", ".join(map(str, kept))} written again after retry; left out.', file=sys.stderr)
+            tried |= candidates
+        keep = [l for l in lines if l not in stale and l not in fresh]
+        changed = len(keep) != len(lines)
+        if changed or tried is not None:
+            if hlx_helper_running():
+                print('[Kyty launcher] HLX FSR 4 skip list not changed: an HLX helper is running.', file=sys.stderr)
+            else:
+                if changed:
+                    stamp = str(skip) + (now or time.strftime('.bak-%Y%m%d-%H%M%S'))
+                    bak, n = stamp, 0
+                    while os.path.lexists(bak):
+                        n += 1; bak = f'{stamp}-{n}'
+                    shutil.copy2(skip, bak)
+                # Record attempts before removing lines. If saving notes fails, leave the original skip list.
+                if tried is not None:
+                    if tried:
+                        tmp = note.with_name(note.name + '.new')
+                        tmp.write_text(''.join(f'tier {t} d3d12core {d}\n' for t,d in sorted(tried)), encoding='utf-8')
+                        os.replace(tmp, note)
+                    elif note.is_file(): note.unlink()
+                if changed:
+                    if any(l.strip() for l in keep):
+                        tmp = skip.with_name(skip.name + '.new')
+                        tmp.write_text(''.join(l + '\n' for l in keep), encoding='utf-8')
+                        os.replace(tmp, skip)
+                    else:
+                        skip.unlink()
+                    if stale:
+                        gone = sorted({entry(l)[0] for l in stale})
+                        print(f'[Kyty launcher] HLX FSR 4 skip list: tier {", ".join(map(str, gone))} dropped, written for another '
+                              f'd3d12core.dll than this one ({current} bytes); the file was kept as {os.path.basename(bak)}.', file=sys.stderr)
+                    if fresh:
+                        gone = sorted({entry(l)[0] for l in fresh})
+                        print(f'[Kyty launcher] HLX FSR 4 skip list: tier {", ".join(map(str, gone))} given one more try; '
+                              f'the file was kept as {os.path.basename(bak)}.', file=sys.stderr)
+        if not skip.is_file(): return bak
+        found = [e for e in map(entry, read()) if e]
+    except OSError as error:
+        print(f'[Kyty launcher] HLX FSR 4 skip list {skip} not read ({error}).', file=sys.stderr)
+        return bak
+    tiers = sorted({t for t, _ in found})
+    stale = sorted({t for t, b in found if current is not None and b != current})
+    print(f'[Kyty launcher] HLX FSR 4 skips tier {", ".join(map(str, tiers)) or "none"} (HLX_FSR_skip.txt; d3d12core '
+          f'{", ".join(map(str, sorted({b for _, b in found}))) or "?"}, this one {current if current is not None else "?"})'
+          + (f'; tier {", ".join(map(str, stale))} for another d3d12core.dll (KYTYPS5_HLX_SKIP_GUARD=1 drops those)' if stale else '')
+          + ': deleting or moving the file aside lets it try them again.', file=sys.stderr)
+    return bak
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['--init']: initialize()
+    elif len(sys.argv) == 3 and sys.argv[1] == '--hlx-skip-guard': hlx_skip_guard(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--astro': astro(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--import-helix-zip':
         try: import_hlx_fsr4(Path(sys.argv[2]))
@@ -424,4 +587,4 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['--mako-config']: mako_config()
     elif sys.argv[1:] == ['--lossless']: print(lossless_dll() or '')
     elif len(sys.argv) == 3 and sys.argv[1] == '--setup-lossless': setup_lossless(sys.argv[2])
-    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL')
+    else: raise SystemExit('Usage: prepare-runtime.py --init | --astro GAME | --title GAME | --gta-profile SCAN | --mako-config | --lossless | --setup-lossless DLL | --hlx-skip-guard HLX_HOME')

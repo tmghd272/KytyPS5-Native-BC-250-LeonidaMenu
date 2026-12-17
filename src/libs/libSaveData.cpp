@@ -263,6 +263,8 @@ struct SaveDataBackup {
 	uint8_t                   reserved[32];
 };
 
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_COMMIT = 1u;
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_CANCEL = 2u;
 static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC = (1u << 16u);
 static constexpr uint32_t SAVE_DATA_COMMIT_MODE_BACKUP_ASYNC = 1u;
 
@@ -289,6 +291,9 @@ struct SaveDataTransactionMount {
 	int32_t               resource = -1;
 	std::filesystem::path directory;
 	bool                  prepared = false;
+	// sceSaveDataCancel could not copy the save back over the private copy: the copy holds whatever was left of it
+	// (nothing, at worst), so it must not be prepared or published until a Cancel restores it.
+	bool restore_failed = false;
 };
 
 static std::map<std::filesystem::path, SaveDataMemory> g_save_data_memory;
@@ -627,13 +632,9 @@ static int copy_directory(const std::filesystem::path& from, const std::filesyst
 	return OK;
 }
 
-static int commit_transaction(int32_t resource) {
-	std::vector<size_t> slots;
-	for (size_t slot = 0; slot < g_transaction_mounts.size(); slot++) {
-		const auto& mount = g_transaction_mounts[slot];
-		if (mount.has_value() && mount->resource == resource && mount->prepared) {
-			slots.push_back(slot);
-		}
+static int commit_slots(const std::vector<size_t>& slots) {
+	for (size_t slot : slots) {
+		if (!g_transaction_mounts[slot] || g_transaction_mounts[slot]->restore_failed) return SAVE_DATA_ERROR_INTERNAL;
 	}
 
 	// Copy every participant before touching any save so a failure leaves all of them as
@@ -679,6 +680,18 @@ static int commit_transaction(int32_t resource) {
 		remove_empty_directory(transaction_root(directory));
 	}
 	return status;
+}
+
+static int commit_transaction(int32_t resource) {
+	std::vector<size_t> slots;
+	for (size_t slot = 0; slot < g_transaction_mounts.size(); slot++) {
+		const auto& mount = g_transaction_mounts[slot];
+		if (mount.has_value() && mount->resource == resource && mount->prepared && !mount->restore_failed) {
+			slots.push_back(slot);
+		}
+	}
+
+	return commit_slots(slots);
 }
 
 int KYTY_SYSV_ABI SaveDataInitialize3(const void* /*init*/) {
@@ -1173,16 +1186,28 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 		return SAVE_DATA_ERROR_NOT_FOUND;
 	}
 
-	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
-		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
-	}
 	const auto directory = g_mount_slots.Directory(static_cast<size_t>(slot));
+	auto&      transaction = g_transaction_mounts[static_cast<size_t>(slot)];
+	// (bc250) UMOUNT_MODE_COMMIT publishes this mount's prepared update, as sceSaveDataCommit would (a failed
+	// commit keeps the save as it was and still unmounts).
+	int commit_status = OK;
+	if (transaction.has_value() && (mode & SAVE_DATA_UMOUNT_MODE_COMMIT) != 0 && (mode & SAVE_DATA_UMOUNT_MODE_CANCEL) == 0 &&
+	    transaction->prepared && g_transaction_resources.contains(transaction->resource)) {
+		commit_status = commit_slots({static_cast<size_t>(slot)});
+	}
 	LibKernel::FileSystem::Umount(point);
 	g_mount_slots.Release(static_cast<size_t>(slot));
-	auto& transaction = g_transaction_mounts[static_cast<size_t>(slot)];
 	if (transaction.has_value()) {
 		remove_transaction_stage(directory);
 		transaction.reset();
+	}
+	if (commit_status != OK) {
+		// The save is as it was before the transaction (a failed commit keeps it), but the update the title asked for
+		// was not published: it must hear that, and no backup finished.
+		return commit_status;
+	}
+	if ((mode & SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC) != 0) {
+		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
 	}
 
 	return OK;
@@ -1215,6 +1240,11 @@ int KYTY_SYSV_ABI SaveDataPrepare(const SaveDataMountPoint*   mount_point,
 	    !g_transaction_resources.contains(param->resource)) {
 		return SAVE_DATA_ERROR_PARAMETER;
 	}
+	if (transaction->restore_failed) {
+		// The private copy is not the save any more (a Cancel could not restore it): publishing it would replace the
+		// save with whatever is left of it.
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
 	transaction->prepared = true;
 
 	return OK;
@@ -1244,6 +1274,41 @@ int KYTY_SYSV_ABI SaveDataCommit(const SaveDataCommitParam* param) {
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP_END, 0, nullptr, nullptr);
 	}
 
+	return OK;
+}
+
+// (bc250) Drops the updates of every mount bound to `resource`: each private copy starts over from the save.
+int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
+	PRINT_NAME();
+
+	LOGF("\t resource = %" PRId32 "\n", resource);
+
+	Common::LockGuard lock(g_mount_mutex);
+	for (size_t slot = 0; slot < g_transaction_mounts.size(); slot++) {
+		auto& mount = g_transaction_mounts[slot];
+		if (!mount.has_value() || mount->resource != resource) {
+			continue;
+		}
+		const auto      stage = g_mount_slots.Directory(slot);
+		std::error_code error;
+		const bool exists = std::filesystem::exists(mount->directory, error);
+		mount->restore_failed = true;
+		if (!error && !exists) {
+			// A new transaction has no published save; retain only its original metadata.
+			for (std::filesystem::directory_iterator it(stage, error), end; !error && it != end; it.increment(error)) {
+				if (it->path().filename() != "sce_sys") std::filesystem::remove_all(it->path(), error);
+			}
+			mount->restore_failed = bool(error);
+		} else if (!error) {
+			std::filesystem::remove_all(stage, error);
+			if (!error && copy_directory(mount->directory, stage) == OK) {
+				mount->restore_failed = false;
+			} else {
+				std::filesystem::create_directories(stage, error);
+			}
+		}
+		mount->prepared = false;
+	}
 	return OK;
 }
 
@@ -1620,6 +1685,7 @@ LIB_DEFINE(InitSaveDataNative_1) {
 	LIB_FUNC("lJUQuaKqoKY", ::Libs::SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", ::Libs::SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", ::Libs::SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", ::Libs::SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&::Libs::SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", ::Libs::SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", ::Libs::SaveData::SaveDataSetSaveDataMemory2);
@@ -1651,6 +1717,7 @@ LIB_DEFINE(InitSaveData_1) {
 	LIB_FUNC("lJUQuaKqoKY", SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", SaveData::SaveDataSetSaveDataMemory2);

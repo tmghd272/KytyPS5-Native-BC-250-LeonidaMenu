@@ -1,6 +1,7 @@
 #include "libs/audio.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
+#include "libs/padPorts.h"
 
 #include <algorithm>
 #include <array>
@@ -726,6 +727,31 @@ void TestAdvancedGrainsPlayOldestFirst() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+void TestPadPortsFollowTheActivePad() {
+	using namespace Libs::Controller;
+	for (const uint16_t type: {uint16_t {0}, uint16_t {3}, uint16_t {6}}) {
+		const auto context = CreateContext();
+		auto       param   = MakeParam();
+		param.port_type    = type;
+		const auto port    = CreatePort(context, param);
+		auto check_output  = [port](uint16_t expected) {
+			PortState state {};
+			Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK, "port state failed");
+			Check(state.output == expected, "wrong output after changing the active pad");
+		};
+
+		check_output(1); // No pad or DS4.
+		SetActivePadPorts(PadPorts::SpeakerAndVibration);
+		check_output(type == 0 ? 1 : 4); // DualSense or grips with speaker enabled.
+		SetActivePadPorts(PadPorts::Vibration);
+		check_output(type == 6 ? 4 : 1); // Grips with speaker disabled.
+		SetActivePadPorts(PadPorts::None);
+		check_output(1); // Disconnect with the port still open.
+		AudioOut2::AudioOut2PortDestroy(port);
+		AudioOut2::AudioOut2ContextDestroy(context);
+	}
+}
+
 void TestPortGainAndValidation() {
 	const auto context = CreateContext();
 	const auto port = CreatePort(context, MakeParam());
@@ -998,6 +1024,7 @@ int main() {
 	TestPcmCopiedBeforeScratchBufferReuse();
 	TestAdvancedGrainsPlayOldestFirst();
 	TestPortGainAndValidation();
+	TestPadPortsFollowTheActivePad();
 	TestObjectGainAndAmbisonics();
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();

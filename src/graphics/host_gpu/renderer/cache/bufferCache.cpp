@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #if defined(__linux__)
 #include <sys/stat.h>
@@ -14,6 +15,7 @@
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/presentSource.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -49,6 +51,16 @@ bool LeanCaches() {
 	}();
 	return lean;
 }
+
+} // namespace
+
+// KYTY_PRESENT_DIRECT_DETILE (PresentSource): native primary mode only.
+bool PresentDirectDetile() {
+	static const bool on = PresentSource::ParseSwitch(std::getenv("KYTY_PRESENT_DIRECT_DETILE")) && LeanCaches();
+	return on;
+}
+
+namespace {
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -111,6 +123,48 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		address += chunk;
 		size -= chunk;
 	}
+}
+
+// The staging ring is sized for ordinary uploads. A transfer larger than the ring (a 4K display
+// image read through ObtainBufferForImage is ~32 MiB) otherwise gets a one-time host buffer that is
+// freed only after its submission retires; at one or more per frame these pile up faster than they
+// retire and exhaust host memory. Route such transfers through a second ring, created on the first
+// oversized transfer and grown if a later one is larger, so titles that never upload more than the
+// base ring holds pay nothing for it.
+StreamBuffer& BufferCache::StagingFor(uint64_t size, uint64_t alignment) {
+	constexpr uint64_t LargeStagingMin = 64 * MiB;
+	constexpr uint64_t LargeStagingMax = 256 * MiB;
+	if (size > UINT64_MAX / 2 - alignment) {
+		return m_staging_buffer;
+	}
+	const auto needed = size + alignment;
+	if (needed <= m_staging_buffer.Size()) {
+		return m_staging_buffer;
+	}
+	if (m_large_staging_buffer != nullptr && needed <= m_large_staging_buffer->Size()) {
+		return *m_large_staging_buffer;
+	}
+	// Two transfers in flight before the ring has to wait on the GPU.
+	const auto ring_size = std::max(LargeStagingMin, std::bit_ceil(2 * needed));
+	if (ring_size > LargeStagingMax) {
+		return m_large_staging_buffer != nullptr ? *m_large_staging_buffer : m_staging_buffer;
+	}
+	if (m_large_staging_buffer != nullptr) {
+		// Commands already recorded may still read the old ring.
+		m_scheduler.DeferOperation(
+		    [old = std::move(m_large_staging_buffer)]() mutable { old.reset(); });
+	}
+	m_large_staging_buffer =
+	    std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Upload, ring_size);
+	SetVulkanObjectNameF(m_graphics.device, m_large_staging_buffer->Handle(),
+	                     "Large Staging Buffer");
+	std::fprintf(stderr,
+	             "BufferCache: %llu MiB upload exceeds the %llu MiB staging ring; "
+	             "using a %llu MiB ring for such uploads\n",
+	             static_cast<unsigned long long>(size / MiB),
+	             static_cast<unsigned long long>(m_staging_buffer.Size() / MiB),
+	             static_cast<unsigned long long>(ring_size / MiB));
+	return *m_large_staging_buffer;
 }
 
 void BufferCache::Register(BufferId id) {
@@ -471,7 +525,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
 	const auto source = UploadMemory(
-	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
+	    m_graphics, m_scheduler, StagingFor(total_size, 4), total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
 		    size_t first = 0;
 		    for (const auto& upload: uploads) {
@@ -549,61 +603,13 @@ Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
 	if (!m_graphics.dma_buf_import_enabled || !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces)) {
 		return nullptr;
 	}
-	const auto& device = m_graphics.device;
 	std::vector<vk::Buffer> sources;
 	for (const auto& piece: pieces) {
-		struct stat st {};
-		if (::fstat(piece.fd, &st) != 0) {
+		const vk::Buffer buffer = ImportDmabuf(piece.fd, piece.bo_size);
+		if (!buffer) {
 			return nullptr;
 		}
-		auto found = m_imported_dmabufs.find(st.st_ino);
-		if (found == m_imported_dmabufs.end()) {
-			vk::ExternalMemoryBufferCreateInfo external {};
-			external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-			vk::BufferCreateInfo info {};
-			info.pNext       = &external;
-			info.size        = piece.bo_size;
-			info.usage       = vk::BufferUsageFlagBits::eTransferSrc;
-			info.sharingMode = vk::SharingMode::eExclusive;
-			const auto created = device.createBuffer(info);
-			if (created.result != vk::Result::eSuccess) {
-				return nullptr;
-			}
-			const vk::Buffer buffer       = created.value;
-			const auto       requirements = device.getBufferMemoryRequirements(buffer);
-			const auto       properties =
-			    device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece.fd);
-			const uint32_t types = properties.result == vk::Result::eSuccess
-			                           ? properties.value.memoryTypeBits & requirements.memoryTypeBits
-			                           : 0u;
-			const int fd = types != 0 ? ::dup(piece.fd) : -1; // the import takes ownership
-			if (fd < 0) {
-				device.destroyBuffer(buffer);
-				LOGF("BufferCache: cannot import native dma-buf (memory types 0x%x)\n", types);
-				return nullptr;
-			}
-			vk::ImportMemoryFdInfoKHR import {};
-			import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
-			import.fd         = fd;
-			vk::MemoryAllocateInfo allocate {};
-			allocate.pNext           = &import;
-			allocate.allocationSize  = requirements.size;
-			allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
-			const auto allocated     = device.allocateMemory(allocate);
-			if (allocated.result != vk::Result::eSuccess) {
-				::close(fd);
-				device.destroyBuffer(buffer);
-				return nullptr;
-			}
-			const vk::DeviceMemory memory = allocated.value;
-			if (device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
-				device.freeMemory(memory);
-				device.destroyBuffer(buffer);
-				return nullptr;
-			}
-			found = m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory}).first;
-		}
-		sources.push_back(found->second.buffer);
+		sources.push_back(buffer);
 	}
 	if (m_native_mirror == nullptr || m_native_mirror->Size() < size) {
 		if (m_native_mirror != nullptr) {
@@ -649,6 +655,98 @@ Buffer* BufferCache::ObtainNativeImageSource(uint64_t vaddr, uint64_t size) {
 #endif
 }
 
+vk::Buffer BufferCache::ImportDmabuf(int piece_fd, uint64_t bo_size) {
+#if defined(__linux__)
+	const auto& device = m_graphics.device;
+	struct stat st {};
+	if (::fstat(piece_fd, &st) != 0) {
+		return nullptr;
+	}
+	if (const auto found = m_imported_dmabufs.find(st.st_ino); found != m_imported_dmabufs.end()) {
+		return found->second.buffer;
+	}
+	vk::ExternalMemoryBufferCreateInfo external {};
+	external.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+	vk::BufferCreateInfo info {};
+	info.pNext       = &external;
+	info.size        = bo_size;
+	info.usage       = vk::BufferUsageFlagBits::eTransferSrc;
+	if (PresentDirectDetile()) {
+		info.usage |= vk::BufferUsageFlagBits::eStorageBuffer; // read in place by the detile shader
+	}
+	info.sharingMode = vk::SharingMode::eExclusive;
+	const auto created = device.createBuffer(info);
+	if (created.result != vk::Result::eSuccess) {
+		return nullptr;
+	}
+	const vk::Buffer buffer       = created.value;
+	const auto       requirements = device.getBufferMemoryRequirements(buffer);
+	const auto       properties =
+	    device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, piece_fd);
+	const uint32_t types = properties.result == vk::Result::eSuccess
+	                           ? properties.value.memoryTypeBits & requirements.memoryTypeBits
+	                           : 0u;
+	const int fd = types != 0 ? ::dup(piece_fd) : -1; // the import takes ownership
+	if (fd < 0) {
+		device.destroyBuffer(buffer);
+		LOGF("BufferCache: cannot import native dma-buf (memory types 0x%x)\n", types);
+		return nullptr;
+	}
+	vk::ImportMemoryFdInfoKHR import {};
+	import.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+	import.fd         = fd;
+	vk::MemoryAllocateInfo allocate {};
+	allocate.pNext           = &import;
+	allocate.allocationSize  = requirements.size;
+	allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
+	const auto allocated     = device.allocateMemory(allocate);
+	if (allocated.result != vk::Result::eSuccess) {
+		::close(fd);
+		device.destroyBuffer(buffer);
+		return nullptr;
+	}
+	const vk::DeviceMemory memory = allocated.value;
+	if (device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
+		device.freeMemory(memory);
+		device.destroyBuffer(buffer);
+		return nullptr;
+	}
+	m_imported_dmabufs.emplace(st.st_ino, ImportedDmabuf {buffer, memory});
+	return buffer;
+#else
+	(void)piece_fd;
+	(void)bo_size;
+	return nullptr;
+#endif
+}
+
+std::vector<vk::DescriptorBufferInfo> BufferCache::ObtainNativeImageSourcePieces(uint64_t vaddr, uint64_t size) {
+#if defined(__linux__)
+	std::vector<NativeGpu::NativeDmabufPiece> pieces;
+	if (!PresentDirectDetile() || !m_graphics.dma_buf_import_enabled ||
+	    !NativeGpu::ShadowDmabufPieces(vaddr, size, pieces) || pieces.empty() || pieces.size() > 8) return {};
+	uint64_t covered = 0;
+	for (const auto& p: pieces) {
+		if (p.len == 0 || p.bo_offset > p.bo_size || p.len > p.bo_size - p.bo_offset ||
+		    covered > size || p.len > size - covered || ((p.bo_offset | p.len) & 3u)) return {};
+		covered += p.len;
+	}
+	if (covered != size) return {};
+	std::vector<vk::DescriptorBufferInfo> result;
+	result.reserve(pieces.size());
+	for (const auto& p: pieces) {
+		const auto buffer = ImportDmabuf(p.fd, p.bo_size);
+		if (!buffer) return {};
+		result.emplace_back(buffer, p.bo_offset, p.len);
+	}
+	return result;
+#else
+	(void)vaddr;
+	(void)size;
+	return {};
+#endif
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid image source\n");
@@ -671,7 +769,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		return ObtainBuffer(vaddr, size, false, false);
 	}
 
-	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
+	return UploadMemory(m_graphics, m_scheduler, StagingFor(size, 16), size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
 		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {

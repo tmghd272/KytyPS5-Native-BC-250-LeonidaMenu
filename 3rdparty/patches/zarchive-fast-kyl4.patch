@@ -1,3 +1,15 @@
+diff --git a/include/zarchive/zarchivecommon.h b/include/zarchive/zarchivecommon.h
+--- a/include/zarchive/zarchivecommon.h
++++ b/include/zarchive/zarchivecommon.h
+@@ -256,7 +256,7 @@
+ 
+ 			bool IsWithinValidRange(uint64_t fileSize) const
+ 			{
+-				return (offset + size) <= fileSize;
++				return offset <= fileSize && size <= fileSize - offset;
+ 			}
+ 		};
+ 
 diff --git a/include/zarchive/zarchivereader.h b/include/zarchive/zarchivereader.h
 index 2352c91..eeee7af 100644
 --- a/include/zarchive/zarchivereader.h

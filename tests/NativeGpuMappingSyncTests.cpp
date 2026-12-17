@@ -24,6 +24,10 @@ static std::atomic<unsigned>  fence_calls {0};
 static std::atomic<unsigned>  va_calls {0};
 static std::atomic<unsigned>  gem_close_calls {0};
 static std::atomic<uint64_t>  query_point {0};
+static unsigned gfx_flushes = 0, kfd_flushes = 0;
+static bool missing_live_flush = false;
+static int vm_flush_errno = 0;
+static unsigned vm_flush_calls = 0;
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
 	va_list args;
@@ -39,6 +43,20 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
 		if (block_fence.exchange(false)) {
 			fence_entered.set_value();
 			fence_release.wait();
+		}
+	} else if (request == DRM_IOCTL_AMDGPU_VM) {
+		auto& vm = *static_cast<union drm_amdgpu_vm*>(argument);
+		if (vm.in.op == GemBacking::kVmOpBc250Flush) {
+			++vm_flush_calls;
+			if (vm_flush_errno) { errno = vm_flush_errno; return -1; }
+			if (missing_live_flush) {
+				errno = EINVAL;
+				return -1;
+			}
+			const bool kfd = (vm.in.flags & 1u) != 0;
+			++gfx_flushes;
+			kfd_flushes += kfd;
+			vm.out.flags = (kfd ? 0x01000000u : 0u) | 2u;
 		}
 	} else if (request == DRM_IOCTL_SYNCOBJ_QUERY) {
 		auto* q = static_cast<drm_syncobj_timeline_array*>(argument);
@@ -72,7 +90,34 @@ static void Check(bool ok, const char* message) {
 }
 
 namespace Libs::Graphics::NativeGpu {
+// This target does not link the translator. Accept just our closing IB.
+bool CpShadowTailOk(std::span<const uint32_t> ib) {
+	return std::ranges::equal(ib, kCpShadowOff);
+}
+
 struct GemBackingMappingTest {
+	static void StreamSlots() {
+		std::unique_ptr<NativeSubmitter> sub(new NativeSubmitter);
+		sub->SetAsync(true);
+		sub->m_ib_va = 0x100000000ull;
+		sub->m_ib_cpu = mmap(nullptr, NativeSubmitter::kIbSize, PROT_READ | PROT_WRITE,
+		                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		Check(sub->m_ib_cpu != MAP_FAILED, "test IB storage");
+		for (auto& slot: sub->m_slot) slot.seq = 17; // WAIT_CS mock leaves status nonzero
+		auto& slot = sub->m_slot[0];
+		slot.chunk = 20;
+		volatile uint32_t done = 20;
+		auto write = [&] { return sub->WriteStreamIb(kCpShadowOff, 17, {}, 22, &done); };
+		Check(!write(), "PFP is still in this chunk");
+		done = 21;
+		slot.target.ring = 1;
+		Check(!write(), "same sequence on unrelated ring");
+		slot.target.ring = 0;
+		Check(!sub->WriteStreamIb(kCpShadowOff, 17, {}, 22, nullptr), "release opt-out retains slot");
+		Check(write() == sub->m_ib_va && slot.chunk == 22 && slot.seq == 17, "advance reuses only IB storage");
+		Check(!write() && sub->m_stream_released == 1, "new owner retained");
+	}
+
 	static std::unique_ptr<GemBacking> Make(bool defer = false) {
 		std::unique_ptr<GemBacking> g(new GemBacking);
 		g->m_size   = GemBacking::BlockSize();
@@ -185,11 +230,52 @@ struct GemBackingMappingTest {
 };
 } // namespace Libs::Graphics::NativeGpu
 
-int main() {
+static void TestSelectiveFlush(uint64_t base) {
+	using Libs::Graphics::NativeGpu::GemBackingMappingTest;
+	using Libs::Graphics::NativeGpu::KfdBusy;
+	auto gem = GemBackingMappingTest::Make();
+	Check(GemBacking::KfdFlushOnMapMode() == 3, "mode 3 selected");
+	Check(gem->MapView(base, 0x4000, 0, PROT_READ | PROT_WRITE) && gem->BindView(base, 0x4000, 0),
+	      "fresh view bound");
+	Check(fence_calls == 1 && gfx_flushes == 0, "fresh bind waits without live flush");
+	Check(gem->BindView(base, 0x4000, 0), "existing view rebound");
+	Check(gfx_flushes == 1 && kfd_flushes == 0 && fence_calls == 1, "idle rebind invalidates just GFX");
+	gem->PayOwedFlush();
+	Check(kfd_flushes == 1, "next KFD submit covers the deferred invalidate");
+	KfdBusy::submitting++;
+	GemBacking::BeginBindBatch();
+	Check(gem->BindView(base, 0x4000, 0) && kfd_flushes == 1, "batched rebind has not flushed early");
+	Check(gem->EndBindBatch() && kfd_flushes == 2, "stale batch flushes queued KFD after publication");
+	Check(gem->UnbindView(base, 0x4000) && kfd_flushes == 3, "unmap flushes queued KFD");
+	const uint64_t aperture = base + 0x20000;
+	gem->SetPrtAperture(0, aperture, 0x4000);
+	const unsigned before_aperture = kfd_flushes;
+	Check(gem->MapView(aperture, 0x4000, 0, PROT_READ | PROT_WRITE) && gem->BindView(aperture, 0x4000, 0) &&
+	          kfd_flushes == before_aperture + 1,
+	      "first real view in a PRT aperture flushes queued KFD");
+	KfdBusy::submitting--;
+
+	auto unsupported = GemBackingMappingTest::Make();
+	missing_live_flush = true;
+	const unsigned before = fence_calls.load();
+	Check(unsupported->BindView(base, 0x4000, 0) && unsupported->BindView(base, 0x4000, 0) &&
+	          fence_calls == before + 2 && unsupported->IsGpuRangeReady(base, 0x4000),
+	      "old kernel falls back to the timeline wait for the rebind");
+	std::puts("NativeGpuMappingSyncTests: mode 3 passed");
+}
+
+int main(int argc, char** argv) {
+	// The mock exercises Kyty's legacy kept-window repair, so ignore the host kernel's capability.
+	Check(setenv("KYTY_NATIVE_GPU_KEPT_REMAP", "1", 1) == 0, "select mock kept-window repair");
 	auto  gem = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make(false);
 	void* reservation = ::mmap(nullptr, 0x400000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	Check(reservation != MAP_FAILED, "reserve host views");
 	const auto base = reinterpret_cast<uint64_t>(reservation);
+	if (argc == 2 && std::strcmp(argv[1], "--mode3") == 0) {
+		Check(setenv("KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP", "3", 1) == 0, "set mode 3");
+		TestSelectiveFlush(base);
+		return 0;
+	}
 
 	// 1. Standard synchronous bind + lock-free query concurrency while fence is held
 	Check(gem->MapView(base, 0x2000, 0, PROT_READ | PROT_WRITE), "MapView");
@@ -243,9 +329,12 @@ int main() {
 
 	// 3. Failed GEM_VA ioctl (-EINVAL) MUST NOT advance m_va_point or publish GPU readiness
 	Check(gem->MapView(base + 0xC000, 0x4000, 0xC000, PROT_READ | PROT_WRITE), "MapView for GEM_VA rejection");
+	const auto issued = gem->VaIssued();
+	Check(issued > 0, "accepted GEM_VA advances issue serial");
 	const uint64_t point_before_fail = Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem);
 	fail_va = true;
 	const auto reject_res = gem->BindViewResult(base + 0xC000, 0x4000, 0xC000);
+	Check(issued == gem->VaIssued(), "failed GEM_VA cannot advance issue serial");
 	Check(reject_res.state == GemBacking::BindState::Indeterminate && !reject_res.Publishable(),
 	      "rejected GEM_VA returns Indeterminate and not Publishable");
 	Check(Libs::Graphics::NativeGpu::GemBackingMappingTest::VaPoint(*gem) == point_before_fail,
@@ -265,16 +354,23 @@ int main() {
 	          gem->IsGpuWritable(base + 0x5000),
 	      "unbound hole and surviving tails");
 
+	const auto listed_before_0 = gem->ListedHandlesGen();
 	Check(gem->BindExternal(base + 0x2000, 0x3000, true), "external bind");
+	Check(gem->ListedHandlesGen() > listed_before_0, "listed handle mutation advances generation");
 	Check(gem->IsGpuWritable(base + 0x3000) && !gem->IsBacked(base + 0x3000), "external query");
+	const auto listed_before_1 = gem->ListedHandlesGen();
 	Check(gem->UnbindExternal(base + 0x3000, 0x1000), "external partial unbind");
+	Check(gem->ListedHandlesGen() > listed_before_1, "listed handle mutation advances generation");
 	Check(gem->IsGpuWritable(base + 0x2000) && !gem->IsGpuMapped(base + 0x3000) && gem->IsGpuWritable(base + 0x4000),
 	      "external surviving tails");
+	const auto listed_before_2 = gem->ListedHandlesGen();
 	Check(gem->BindExternal(base + 0x2000, 0x1000, false), "external protection replacement");
+	Check(gem->ListedHandlesGen() > listed_before_2, "listed handle mutation advances generation");
 	Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000), "external read-only protection");
 
 	// 6. Contended ReleaseRetired drains cleanly without leaking BOs, and KFD flush failure stays fail-closed
 	Libs::Graphics::NativeGpu::GemBackingMappingTest::CheckContendedReleaseDrainsLater(*gem);
+	Libs::Graphics::NativeGpu::GemBackingMappingTest::StreamSlots();
 	Libs::Graphics::NativeGpu::GemBackingMappingTest::CheckKfdFlushFailureDoesNotAdvance();
 	gem.reset();
 
@@ -304,6 +400,30 @@ int main() {
 	Check(defer_gem->WaitVaDeferred(defer_res2.point), "WaitVaDeferred succeeds on retry");
 	Check(defer_gem->IsGpuRangeReady(base + 0x4000, 0x4000), "range ready after WaitVaDeferred retry");
 	defer_gem.reset();
+
+	// A coalesced wait must not publish readiness or invalidate KFD ahead of the fence.
+	{
+		auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+		Check(g->MapView(base, 0x4000, 0, PROT_READ | PROT_WRITE) && g->BindView(base, 0x4000, 0),
+		      "existing direct view before coalesced rebind");
+		const auto waits = fence_calls.load();
+		const auto changes = g->VaChanges();
+		GemBacking::DeferVaSync scope(g.get());
+		const auto rebound = g->BindViewResult(base, 0x4000, 0x4000);
+		Check(rebound.state == GemBacking::BindState::Batched && rebound.Publishable(),
+		      "coalesced direct bind records its fence");
+		Check(!g->IsGpuRangeReady(base, 0x4000) && g->VaChanges() == changes,
+		      "coalesced rebind remains pending");
+		Check(g->BindExternal(base + 0x10000, 0x1000, true), "external bind in the same scope");
+		Check(!g->IsGpuRangeReady(base + 0x10000, 0x1000), "coalesced external bind remains pending");
+		Check(fence_calls == waits, "no fences waited before coalesced scope flush");
+		const auto changes_before_fence = g->VaChanges(); // external cleanup already bumps this
+		scope.Flush();
+		Check(fence_calls == waits + 1 && g->VaChanges() == changes_before_fence + 1,
+		      "one fence wait followed by invalidation");
+		Check(g->IsGpuRangeReady(base, 0x4000) && g->IsGpuRangeReady(base + 0x10000, 0x1000),
+		      "coalesced fence makes both mappings ready");
+	}
 
 	// 8. Resident direct-source eligibility & RetypeView alias propagation
 	auto res_gem = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make(false);
@@ -384,6 +504,23 @@ int main() {
 	    },
 	    "kept-window repair failure fails closed");
 
+	{
+		auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+		vm_flush_calls = 0;
+		vm_flush_errno = ETIMEDOUT;
+		Check(g->LiveVmFlush(8) == -ETIMEDOUT && g->LiveVmFlush(8) == -ETIMEDOUT && vm_flush_calls == 2, "transient timeout retries");
+		vm_flush_errno = 0;
+		Check(g->LiveVmFlush(8) == 0 && vm_flush_calls == 3, "successful retry");
+		vm_flush_errno = EOPNOTSUPP;
+		Check(g->LiveVmFlush(8) == -EOPNOTSUPP && g->LiveVmFlush(8) == -EOPNOTSUPP && vm_flush_calls == 4, "unsupported flush latches after success");
+		for (int err: {EINVAL, ENOTTY, EOPNOTSUPP}) {
+			auto unsupported = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+			vm_flush_errno = err;
+			unsigned before = vm_flush_calls;
+			Check(unsupported->LiveVmFlush(8) == -EOPNOTSUPP && unsupported->LiveVmFlush(8) == -EOPNOTSUPP && vm_flush_calls == before + 1, "unsupported initial flush latches");
+		}
+		vm_flush_errno = 0;
+	}
 	::munmap(reservation, 0x400000);
 	std::puts("NativeGpuMappingSyncTests: passed (VA_DEFER=0/1, timeouts, rejections, aliases, fail-closed)");
 }

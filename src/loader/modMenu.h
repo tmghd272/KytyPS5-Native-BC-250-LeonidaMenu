@@ -14,6 +14,7 @@ namespace ModMenu {
 // Only active for title PPSA38500 and only when leonida_menu.elf can be found; otherwise it does nothing.
 bool WantsLowBase(); // true when the main executable should be mapped at 0x400000
 void Install(Program* main_program, SymbolDatabase* symbols);
+void HostStandardElf(const char* path, SymbolDatabase* symbols); // experiment: map + relocate a plain ELF payload, not started
 
 } // namespace ModMenu
 

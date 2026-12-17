@@ -43,3 +43,23 @@ Gap classifications are inferred from the next observed chunk and its CPU timeli
 Thread summaries use the emulator's guest thread ID across the lifetime of the thread and associate it with the Linux TID and recorded name. Each outer HLE wait scope charges wall and CPU time once, including any nested waits under the outer category. Snapshots sample a thread's total CPU clock and wait counters every two seconds, with a partial active-wait interval when available. Scope time includes HLE bookkeeping and time descheduled while in the scope. Known futex value-mismatch returns and nonblocking mutex/semaphore attempts are counted as polls. Time outside the probes can contain useful work, userspace polling, other HLE functions, or descheduling. APR and AMM completion waits are reported separately. The analyzer does not pair a hot thread's wait causally with a particular gfx gap. Host schedstat and PSI samples can add context on contention without profiling or changing scheduling.
 
 The enabled recorder adds a background sampler, clocks and atomics in scoped waits, one pair of clock packets per sampled gfx chunk, and an AMDGPU timestamp ioctl at most once per second while eligible work is being translated. Default-off calls avoid recorder initialization and per-event locks or formatting. Actual frame-time overhead must be measured on the target scene.
+
+## Real-frame latency proxies (`latency.py`)
+
+With `KYTY_CRITICAL_PATH=1`, the recorder also logs successful guest pad
+polls (`PadSample`), upscaler frame boundaries tied to their translated DCB
+chunk (`FrameBoundary`), frame-generation GPU time per boundary (`FgGpu`),
+presenter submits (`PresentSubmit`), dynamic-FG ticks (`DynamicTick`) and
+every non-blank `vkQueuePresentKHR` (`Present`, with a synthetic flag:
+generated frames are keyed by their newer real parent and never counted as
+real frames).
+
+    python3 latency.py /path/critical-path.p0 [--handle N] > frames.csv
+
+Each row is one real frame that joins boundary → translation → guest
+enqueue → present. These are timing proxies, not input-to-photon latency:
+the poll is the newest guest pad read before the frame's enqueue (a temporal
+association, not proof the frame consumed it), and the present time is when
+`vkQueuePresentKHR` was called, not when the compositor or display showed
+it. Use paired runs and compare distributions; an incomplete trace is
+rejected.

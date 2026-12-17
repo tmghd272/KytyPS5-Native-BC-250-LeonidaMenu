@@ -102,6 +102,7 @@ public:
 		}
 		q->m_queue_id    = a.queue_id;
 		q->m_has_queue   = true;
+		q->ApplyAcbCuCap();
 		constexpr uint64_t kSlice = 8192;
 		void* db = ::mmap(nullptr, kSlice, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.doorbell_offset & ~(kSlice - 1)));
 		if (db == MAP_FAILED) {
@@ -132,6 +133,7 @@ public:
 	}
 
 	~KfdQueue() {
+		KfdBusy::Remove(m_busy_slot);
 		if (m_has_queue) {
 			struct kfd_ioctl_destroy_queue_args d {};
 			d.queue_id = m_queue_id;
@@ -180,6 +182,7 @@ public:
 			::sched_yield();
 		}
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		// Before every IB, what amdgpu puts before every IB of a CS (gfx_v10_0_emit_mem_sync): an ACQUIRE_MEM
 		// that writes back and invalidates GL2, GLM, GL1, GLV, GLK and GLI. GL2 caches guest memory (GTT,
 		// MTYPE NC) and does not see the title's CPU stores, so without it a dispatch read descriptors the
@@ -236,6 +239,7 @@ public:
 	// EOP log (KfdEopLog) shows which hardware queue (me, pipe, queue) this queue runs on.
 	void RaiseCalibration(uint32_t ctx) {
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x49, 7));
 		Push(0x28u | (5u << 8u) | (3u << 25u)); // bottom of pipe, as Submit's fence
 		Push((1u << 29u) | (2u << 24u));        // 32-bit data, INT_SEL 2
@@ -260,6 +264,7 @@ public:
 			return false;
 		}
 		const uint64_t s = ++m_seq;
+		KfdBusy::Note(m_busy_slot, s);
 		Push(Pkt3(0x3c, 6));
 		Push(5u | (1u << 4u)); // greater or equal, memory
 		Push(static_cast<uint32_t>(va) & ~3u);
@@ -282,6 +287,13 @@ public:
 		return true;
 	}
 
+	// A queue that runs the title's work: its unfinished submissions count for KfdBusy (the relay queue's do not: it
+	// waits on Kyty's own memory).
+	void TrackBusy() {
+		if (m_busy_slot < 0) {
+			m_busy_slot = KfdBusy::Add(reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset), m_seq);
+		}
+	}
 	// The last sequence number the queue has finished (32-bit wrap-around compare with Reached).
 	[[nodiscard]] uint32_t Fence() const { return *reinterpret_cast<volatile const uint32_t*>(static_cast<uint8_t*>(m_ptrs.cpu) + kFenceOffset); }
 	[[nodiscard]] bool     Reached(uint64_t seq) const { return static_cast<int32_t>(Fence() - static_cast<uint32_t>(seq)) >= 0; }
@@ -305,6 +317,41 @@ public:
 			nanosleep(&nap, nullptr);
 		}
 		return true;
+	}
+
+	// KYTY_NATIVE_GPU_ACB_CUS_PER_SH=N (experiment, off by default): the title's asynchronous compute runs on at most N
+	// CUs of each shader array (N even: gfx10 enables CUs in WGP pairs), graphics keeps every CU. 0 when unset. For the
+	// BC-250 question "does PPSA38500's async compute stop finishing above 30 CUs" (#15): 6 = the factory 24 CUs' share.
+	static uint32_t AcbCusPerSh() {
+		static const uint32_t n = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_ACB_CUS_PER_SH");
+			const long  x = v != nullptr ? std::strtol(v, nullptr, 0) : 0;
+			return x >= 2 && x <= 16 ? static_cast<uint32_t>(x & ~1L) : 0u;
+		}();
+		return n;
+	}
+	// The queue's default CU mask (what its dispatches use unless they set COMPUTE_STATIC_THREAD_MGMT_SE* themselves,
+	// which the ACB translator then ANDs with the same cap). KFD maps cu_mask bits symmetrically
+	// (mqd_symmetrically_map_cu_mask): on gfx10 two bits per WGP, WGP0 of every SE/SH first, then WGP1, ...; the
+	// bits are logical (the k-th active CU of an SH), so the lowest WGPs x arrays x 2 bits = N CUs per SH.
+	void ApplyAcbCuCap() {
+		const uint32_t n = AcbCusPerSh();
+		if (n == 0) {
+			return;
+		}
+		constexpr uint32_t kArrays = 4; // BC-250: 2 SEs x 2 SHs
+		const uint32_t     bits    = (n / 2u) * kArrays * 2u;
+		uint32_t           mask[2] = {0, 0};
+		for (uint32_t i = 0; i < bits && i < 64; i++) {
+			mask[i / 32u] |= 1u << (i % 32u);
+		}
+		struct kfd_ioctl_set_cu_mask_args a {};
+		a.queue_id    = m_queue_id;
+		a.num_cu_mask = 64; // a multiple of 32; KFD clamps it to the active CUs
+		a.cu_mask_ptr = reinterpret_cast<uintptr_t>(mask);
+		const int r   = KfdIoctl(AMDKFD_IOC_SET_CU_MASK, &a);
+		std::fprintf(stderr, "KfdQueue: queue %u CU mask 0x%08x%08x (%u CUs per shader array, KYTY_NATIVE_GPU_ACB_CUS_PER_SH): %s\n",
+		             m_queue_id, mask[1], mask[0], n, r == 0 ? "set" : std::strerror(-r));
 	}
 
 	// True when KFD sized its queues' wave save areas for more CUs than amdgpu counted at init (the
@@ -515,6 +562,7 @@ private:
 	volatile uint64_t* m_doorbell = nullptr;
 	uint64_t          m_wptr      = 0;
 	uint64_t          m_seq       = 0;
+	int               m_busy_slot = -1; // TrackBusy
 };
 
 // The end-of-pipe interrupt of the tracker's releases: a KFD signal event whose id they carry as

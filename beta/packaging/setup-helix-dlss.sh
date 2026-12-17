@@ -1,54 +1,49 @@
 #!/usr/bin/env bash
-# Build the user-owned DLSS network with the original HelixSR setup.
+# Build the user-owned HLX DLSS (Model E, Vulkan + DX12) network with the official unmodified HelixSR setup.
 set -euo pipefail
 
-if [[ $# == 0 && -t 0 ]]; then
-    read -r -e -p 'Absolute path to the official HelixSR 3.4.1 ZIP: ' archive || exit 2
-    [[ -n "$archive" ]] && set -- "$archive"
-fi
-[[ $# == 1 ]] || { echo 'Usage: AppRun --setup-helix-dlss /path/to/HelixSR-3.4.1.zip' >&2; exit 2; }
 bundle="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-share="${KYTYPS5_DATA_ROOT:?}/upscalers"
-proton="${KYTY_HLX_PROTON:-$share/proton}"
-wine="$proton/bin/wine"
-[[ -x "$wine" ]] || { echo 'Register Proton 11 first with --import-upscalers --proton /path/to/files.' >&2; exit 2; }
-zip="$(realpath -e -- "$1")"
-"$bundle/bin/python3" -I "$bundle/prepare-runtime.py" --import-helix-zip "$zip"
+py="$bundle/bin/python3"
+[[ -x "$py" ]] || py="$(command -v python3)"
+updater="$bundle/updater.py"
 
-mkdir -p "$share"
-exec 9>"$share/.helix-dlss-setup.lock"
-flock -w 60 9
-work="$(mktemp -d "$share/.dlss-setup.XXXXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
-"$bundle/bin/python3" -I -m zipfile -e "$zip" "$work"
-release="$work/HelixSR-3.4.1"
-chmod +x "$release/helixsr-setup.sh"
-find "$release/setup" -type f \( -name '*.sh' -o -name launch_synth \) -exec chmod +x {} +
-mkdir "$work/bin"
-ln -s -- "$wine" "$work/bin/wine"
-# The final hook installs add-ons into desktop PC games. Only the synthesis step is used here.
-"$bundle/bin/python3" -I - "$release/helixsr-setup.sh" <<'PYSETUP'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1])
-source = path.read_text()
-hook = 'exec "$PY" "$PKG/helixsr_install.py" "$HERE" "${INST[@]}"'
-if source.count(hook) != 1:
-    raise SystemExit("Unrecognized HelixSR setup script")
-path.write_text(source.replace(hook, "exit 0"))
-PYSETUP
-echo 'HelixSR will prompt before downloading any NVIDIA component.'
-PATH="$work/bin:$PATH" XDG_DATA_HOME="$work/data" HELIXSR_FORCE_PORTABLE=1 \
-    "$release/helixsr-setup.sh" --no-fg
+args=(update-helix --build-dlss)
+zip_arg=""
+has_consent=0
+has_dlss_dll=0
 
-dll="$release/HelixSR/helixsr.dll"
-dest="$share/dlls/hlx-dlss"
-if [[ ! -f "$dll" || "$(stat -c %s -- "$dll")" -lt 20000000 ]]; then
-    echo 'HelixSR did not produce the local DLSS network. See its setup output above.' >&2
-    exit 1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --consent-nvidia|--yes|-y) has_consent=1; args+=(--consent-nvidia) ;;
+        --no-vulkan|--no-cache|--include-prereleases) args+=("$1") ;;
+        --tag|--dlss-dll)
+            [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 2; }
+            [[ "$1" == "--dlss-dll" ]] && has_dlss_dll=1
+            args+=("$1" "$2"); shift ;;
+        -h|--help)
+            echo 'Usage: AppRun --setup-helix-dlss [HelixSR-X.Y.Z.zip] [--no-vulkan] [--no-cache] [--dlss-dll nvngx_dlss.dll] [--consent-nvidia]'
+            exit 0 ;;
+        -*) echo "Unknown option: $1" >&2; exit 2 ;;
+        *) zip_arg="$1" ;;
+    esac
+    shift
+done
+
+if [[ -n "$zip_arg" ]]; then
+    zip_real="$(realpath -e -- "$zip_arg")"
+    args+=(--zip "$zip_real")
 fi
-mkdir -p "$dest"
-install -m 644 "$release/HelixSR/helixsr.ini" "$dest/helixsr.ini"
-install -m 644 "$dll" "$dest/helixsr.dll.new"
-mv -f -- "$dest/helixsr.dll.new" "$dest/helixsr.dll"
-echo 'HLX DLSS Model E is ready to select.'
+
+if [[ $has_consent -eq 0 && $has_dlss_dll -eq 0 ]]; then
+    if [[ ! -t 0 ]]; then
+        echo 'Pass --consent-nvidia to confirm downloading NVIDIA DLSS 310.7.0 (https://github.com/NVIDIA/DLSS/blob/v310.7.0/LICENSE.txt), or --dlss-dll /path/to/nvngx_dlss.dll.' >&2
+        exit 2
+    fi
+    echo 'HelixSR builds its local HLX DLSS (Model E) network on your PC from NVIDIA DLSS 310.7.0'
+    echo '(https://github.com/NVIDIA/DLSS/blob/v310.7.0/LICENSE.txt) under the HelixSR Freeware License.'
+    echo 'The resulting helixsr.dll stays strictly on this PC and must not be redistributed.'
+    read -r -p 'Download official HelixSR/NVIDIA components and build HLX DLSS (Vulkan + DX12) now? [Y/n] ' reply || exit 2
+    case "$reply" in ''|y|Y|yes|YES) args+=(--consent-nvidia) ;; *) echo 'Cancelled.'; exit 1 ;; esac
+fi
+
+exec "$py" -I "$updater" "${args[@]}"

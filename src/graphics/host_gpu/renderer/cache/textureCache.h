@@ -56,6 +56,10 @@ public:
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
 	void                        UpdateImage(ImageId id);
+	// The native EOP flip already owns this read. Consume the detiled bytes before reusing scratch.
+	// `in_place` (KYTY_PRESENT_DIRECT_DETILE): detile straight from the exported buffer when it holds the display buffer
+	// in one piece, else from the mirror copy; `used_in_place` tells which. An empty result: no native source.
+	[[nodiscard]] TileManager::Result DetileNativeVideoOut(const ImageInfo& info, bool in_place, bool* used_in_place);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);

@@ -17,6 +17,7 @@
 #include "common/virtualMemory.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
@@ -26,7 +27,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,7 +37,13 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -72,6 +81,7 @@ struct Layout {
 	bool     detected  = false;
 };
 Layout   g_lay;
+bool     g_sealed = false; // the menu file carries an integrity seal over its code (v0.7+): its code must stay unmodified
 uint64_t g_span = 0xe0000, g_text = 0x60bdc; // menu image size and size of its code segment
 
 struct Ehdr {
@@ -466,7 +476,684 @@ bool ExtractLoaderImpl(const std::vector<uint8_t>& f, LoaderParts* out, std::str
 }
 // END-PORTABLE
 
+// ---- Host-loader probe (KYTY_LEONIDA_PROBE_LOADER=1): lists what the Leonida loader ELF imports and whether Kyty has it ----
+// BEGIN-PROBE
+struct Sha1 {
+	uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+	uint64_t len  = 0;
+	uint8_t  buf[64];
+	size_t   n = 0;
+	static uint32_t rol(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+	void block(const uint8_t* p) {
+		uint32_t w[80];
+		for (int i = 0; i < 16; i++) {
+			w[i] = (uint32_t(p[i * 4]) << 24) | (uint32_t(p[i * 4 + 1]) << 16) | (uint32_t(p[i * 4 + 2]) << 8) | p[i * 4 + 3];
+		}
+		for (int i = 16; i < 80; i++) {
+			w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+		}
+		uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+		for (int i = 0; i < 80; i++) {
+			uint32_t f, k;
+			if (i < 20) {
+				f = (b & c) | (~b & d);
+				k = 0x5A827999u;
+			} else if (i < 40) {
+				f = b ^ c ^ d;
+				k = 0x6ED9EBA1u;
+			} else if (i < 60) {
+				f = (b & c) | (b & d) | (c & d);
+				k = 0x8F1BBCDCu;
+			} else {
+				f = b ^ c ^ d;
+				k = 0xCA62C1D6u;
+			}
+			const uint32_t t = rol(a, 5) + f + e + k + w[i];
+			e = d;
+			d = c;
+			c = rol(b, 30);
+			b = a;
+			a = t;
+		}
+		h[0] += a;
+		h[1] += b;
+		h[2] += c;
+		h[3] += d;
+		h[4] += e;
+	}
+	void add(const uint8_t* p, size_t m) {
+		len += m;
+		while (m > 0) {
+			const size_t t = std::min(m, sizeof(buf) - n);
+			std::memcpy(buf + n, p, t);
+			n += t;
+			p += t;
+			m -= t;
+			if (n == 64) {
+				block(buf);
+				n = 0;
+			}
+		}
+	}
+	void finish(uint8_t out[20]) {
+		const uint64_t bits = len * 8;
+		const uint8_t  one  = 0x80, zero = 0;
+		add(&one, 1);
+		while (n != 56) {
+			add(&zero, 1);
+		}
+		uint8_t l[8];
+		for (int i = 0; i < 8; i++) {
+			l[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+		}
+		add(l, 8);
+		for (int i = 0; i < 5; i++) {
+			out[i * 4]     = static_cast<uint8_t>(h[i] >> 24);
+			out[i * 4 + 1] = static_cast<uint8_t>(h[i] >> 16);
+			out[i * 4 + 2] = static_cast<uint8_t>(h[i] >> 8);
+			out[i * 4 + 3] = static_cast<uint8_t>(h[i]);
+		}
+	}
+};
+
+// The 11-character NID of a console function name: base64 of the first 8 bytes of SHA-1(name + fixed suffix), reversed, with '/' as '-'.
+std::string NidOfName(const std::string& name) {
+	static const uint8_t kSuffix[16] = {0x51, 0x8D, 0x64, 0xA6, 0x35, 0xDE, 0xD8, 0xC1, 0xE6, 0xB0, 0x39, 0xB1, 0xC3, 0xE5, 0x52, 0x30};
+	Sha1                 s;
+	s.add(reinterpret_cast<const uint8_t*>(name.data()), name.size());
+	s.add(kSuffix, sizeof(kSuffix));
+	uint8_t d[20];
+	s.finish(d);
+	static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+	std::string        out;
+	uint64_t           v = 0;
+	for (int i = 7; i >= 0; i--) { // the first eight bytes, reversed
+		v = (v << 8) | d[i];
+	}
+	for (int k = 0; k < 10; k++) { // ten full 6-bit groups, then the last 4 bits padded with zeros
+		out.push_back(kB64[(v >> (58 - 6 * k)) & 0x3f]);
+	}
+	out.push_back(kB64[(v & 0xf) << 2]);
+	return out;
+}
+
+// The names of the undefined dynamic symbols of an ELF64 (section headers are used; the file must have them) and its
+// DT_NEEDED libraries.
+bool ReadUndefinedSymbols(const std::vector<uint8_t>& f, std::vector<std::string>* und, std::vector<std::string>* needed) {
+	if (f.size() < sizeof(Ehdr)) {
+		return false;
+	}
+	Ehdr eh {};
+	std::memcpy(&eh, f.data(), sizeof(eh));
+	if (eh.shentsize != 64 || eh.shoff + uint64_t(eh.shnum) * 64 > f.size()) {
+		return false;
+	}
+	struct Shdr {
+		uint32_t name, type;
+		uint64_t flags, addr, offset, size;
+		uint32_t link, info;
+		uint64_t align, entsize;
+	};
+	std::vector<Shdr> sh(eh.shnum);
+	std::memcpy(sh.data(), f.data() + eh.shoff, sh.size() * sizeof(Shdr));
+	for (const auto& s: sh) {
+		if (s.type == 11 /*SHT_DYNSYM*/ && s.link < sh.size()) {
+			const auto& str = sh[s.link];
+			for (uint64_t i = 1; (i + 1) * 24 <= s.size; i++) {
+				const uint8_t* e = f.data() + s.offset + i * 24;
+				uint32_t       nm;
+				uint16_t       shndx;
+				std::memcpy(&nm, e, 4);
+				std::memcpy(&shndx, e + 6, 2);
+				if (shndx == 0 && nm != 0 && str.offset + nm < f.size()) {
+					und->push_back(reinterpret_cast<const char*>(f.data() + str.offset + nm));
+				}
+			}
+		} else if (s.type == 6 /*SHT_DYNAMIC*/ && s.link < sh.size()) {
+			const auto& str = sh[s.link];
+			for (uint64_t i = 0; (i + 1) * 16 <= s.size; i++) {
+				int64_t  tag;
+				uint64_t val;
+				std::memcpy(&tag, f.data() + s.offset + i * 16, 8);
+				std::memcpy(&val, f.data() + s.offset + i * 16 + 8, 8);
+				if (tag == 1 /*DT_NEEDED*/ && str.offset + val < f.size()) {
+					needed->push_back(reinterpret_cast<const char*>(f.data() + str.offset + val));
+				}
+			}
+		}
+	}
+	return true;
+}
+// END-PROBE
+
+// Reports what the Leonida loader ELF imports and how much of it Kyty could resolve by NID. Only a read-only report: nothing is loaded or run.
+void ProbeLoaderImports(const std::vector<uint8_t>& file, SymbolDatabase* symbols) {
+	std::vector<std::string> und, needed;
+	if (!ReadUndefinedSymbols(file, &und, &needed)) {
+		LM_LOG("probe: the loader file has no readable dynamic symbol table");
+		return;
+	}
+	for (const auto& n: needed) {
+		LM_LOG("probe: needs library %s", n.c_str());
+	}
+	std::vector<std::string> missing;
+	size_t                   found = 0;
+	for (const auto& name: und) {
+		const std::string nid = NidOfName(name);
+		bool              ok  = false;
+		if (symbols != nullptr) {
+			ok = symbols->FindByNid(nid, SymbolType::Func) != nullptr || symbols->FindByNid(nid, SymbolType::Object) != nullptr ||
+			     symbols->FindByName(name, SymbolType::Func) != nullptr;
+		}
+		if (ok) {
+			found++;
+		} else {
+			missing.push_back(name + " (" + nid + ")");
+		}
+	}
+	LM_LOG("probe: %zu undefined symbols, %zu known to Kyty, %zu not", und.size(), found, missing.size());
+	std::string line;
+	for (const auto& m: missing) {
+		if (line.size() + m.size() > 180) {
+			LM_LOG("probe: missing: %s", line.c_str());
+			line.clear();
+		}
+		line += (line.empty() ? "" : ", ") + m;
+	}
+	if (!line.empty()) {
+		LM_LOG("probe: missing: %s", line.c_str());
+	}
+}
+
+
+// ---- Host a plain (non-console-format) ELF payload: map it, relocate it, resolve its imports by name; nothing is started ----
+// EXPERIMENT (KYTY_LEONIDA_HOST_LOADER=<elf>): the real Leonida loader is a normal FreeBSD-ABI ELF, so it is not accepted by the
+// console-module loader above. Imports are resolved from Kyty's own library tables (by NID), then from the host C/math library
+// (guest and host share the System V calling convention), and whatever is left goes to a stub that logs the call.
+
+// ---- Shims for the few console/BSD calls the real Leonida loader needs that Kyty has no table entry for ----
+int   g_shim_isthreaded = 1;
+FILE* g_shim_stderrp    = stderr;
+
+KYTY_SYSV_ABI int ShimSysctl(const int* mib, uint32_t namelen, void* /*old*/, size_t* /*oldlen*/, const void* /*nw*/, size_t /*nlen*/) {
+	static int n = 0;
+	if (n++ < 40 && mib != nullptr) {
+		LM_LOG("host: sysctl mib[%u] = %d %d %d %d -> refused", namelen, namelen > 0 ? mib[0] : 0, namelen > 1 ? mib[1] : 0, namelen > 2 ? mib[2] : 0,
+		       namelen > 3 ? mib[3] : 0);
+	}
+	return -1;
+}
+KYTY_SYSV_ABI int ShimSysctlbyname(const char* name, void* /*old*/, size_t* /*oldlen*/, const void* /*nw*/, size_t /*nlen*/) {
+	static int n = 0;
+	if (n++ < 40) {
+		LM_LOG("host: sysctlbyname %s -> refused", name != nullptr ? name : "(null)");
+	}
+	return -1;
+}
+KYTY_SYSV_ABI int ShimNotify(int /*device*/, const uint8_t* req, uint64_t /*size*/, int /*blocking*/) {
+	char text[96] = {};
+	if (req != nullptr) {
+		std::strncpy(text, reinterpret_cast<const char*>(req) + 0x2d, sizeof(text) - 1);
+	}
+	LM_LOG("host: on-screen notification: %s", text);
+	return 0;
+}
+KYTY_SYSV_ABI int ShimInetPton(int af, const char* src, void* dst) { return inet_pton(af == 28 ? AF_INET6 : af, src, dst); }
+KYTY_SYSV_ABI int ShimInetAton(const char* s, void* dst) { return inet_aton(s, reinterpret_cast<in_addr*>(dst)); }
+KYTY_SYSV_ABI const char* ShimInetNtoa(uint32_t addr) {
+	in_addr a {};
+	a.s_addr = addr;
+	return inet_ntoa(a);
+}
+KYTY_SYSV_ABI void* ShimLocaltimeS(const time_t* t, struct tm* out) { return localtime_r(t, out); }
+KYTY_SYSV_ABI int ShimIsfinite(double v) { return std::isfinite(v) ? 1 : 0; }
+KYTY_SYSV_ABI int ShimIsfinitef(float v) { return std::isfinite(v) ? 1 : 0; }
+KYTY_SYSV_ABI int ShimIsnormalf(float v) { return std::isnormal(v) ? 1 : 0; }
+KYTY_SYSV_ABI int ShimFpclassifyd(double v) { // FreeBSD values
+	switch (std::fpclassify(v)) {
+		case FP_NAN: return 0x02;
+		case FP_INFINITE: return 0x01;
+		case FP_ZERO: return 0x10;
+		case FP_SUBNORMAL: return 0x08;
+		default: return 0x04;
+	}
+}
+KYTY_SYSV_ABI int ShimIoctl(int fd, unsigned long req, void* arg) {
+	if (req == 0x8004667eul) { // FreeBSD FIONBIO
+		return ioctl(fd, FIONBIO, arg);
+	}
+	LM_LOG("host: ioctl(%d, 0x%lx) not supported", fd, req);
+	return -1;
+}
+
+
+SymbolDatabase* g_host_symbols = nullptr;
+uint64_t        ShimFor(const std::string& n);
+
+// ---- The console environment the real loader expects (payload start-up block, raw system calls, kernel pipes) ----
+// The loader finds a raw "syscall" instruction at getpid()+10 and calls it with BSD system call numbers. Here getpid() is a small
+// stub of ours whose byte +10 enters HostSyscall instead, so nothing reaches the real Linux kernel.
+int      g_rw_fds[4]    = {-1, -1, -1, -1}; // rwpipe[2], rwpair[2]: plain pipes, the loader's "kernel" access has no kernel behind it
+uint64_t g_syscall_stub = 0;
+uint64_t g_fake_fw      = 0x0900; // firmware version reported to the loader (major.minor, BCD)
+
+KYTY_SYSV_ABI uint64_t HostSyscall(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t num) {
+	static int logged = 0;
+	if (logged++ < 150) {
+		LM_LOG("host: syscall %llu (0x%llx) args 0x%llx 0x%llx 0x%llx 0x%llx", static_cast<unsigned long long>(num), static_cast<unsigned long long>(num),
+		       static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4));
+	}
+	(void)a5;
+	(void)a6;
+	switch (num) {
+		case 20: return static_cast<uint64_t>(getpid());
+		case 0x289: { // the loader asks for a record whose word at +0x16 holds the system software version
+			static uint8_t rec[0x100] = {};
+			std::memcpy(rec + 0x16, &g_fake_fw, 2);
+			if (a3 != 0) {
+				*reinterpret_cast<uint64_t*>(a3) = reinterpret_cast<uint64_t>(rec);
+			}
+			return 0;
+		}
+		default: return static_cast<uint64_t>(-1);
+	}
+}
+
+uint64_t MakeSyscallStub() {
+	const uint64_t page = Libs::LibKernel::Memory::AllocateRuntimeMemory(0, 0x1000, Common::VirtualMemory::Mode::ExecuteReadWrite, "leonida_host_sys");
+	if (page == 0) {
+		return 0;
+	}
+	uint8_t* c = reinterpret_cast<uint8_t*>(page);
+	const uint8_t head[] = {0x48, 0xc7, 0xc0, 0x14, 0x00, 0x00, 0x00, // mov rax, 20 (getpid)
+	                        0x49, 0x89, 0xca,                         // mov r10, rcx
+	                        0x4c, 0x89, 0xd1,                         // +10: mov rcx, r10
+	                        0x50,                                     // push rax (7th argument: the call number)
+	                        0x48, 0xb8};                              // mov rax, imm64
+	std::memcpy(c, head, sizeof(head));
+	const uint64_t target = reinterpret_cast<uint64_t>(HostSyscall);
+	std::memcpy(c + sizeof(head), &target, 8);
+	const uint8_t tail[] = {0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0xc3}; // call rax; add rsp, 8; ret
+	std::memcpy(c + sizeof(head) + 8, tail, sizeof(tail));
+	return page;
+}
+
+template <class F>
+F RealImport(const char* name) {
+	if (g_host_symbols == nullptr) {
+		return nullptr;
+	}
+	const SymbolRecord* sr = g_host_symbols->FindByNid(NidOfName(name), SymbolType::Func);
+	return sr != nullptr ? reinterpret_cast<F>(sr->vaddr) : nullptr;
+}
+bool IsRwFd(int fd) { return fd >= 0 && (fd == g_rw_fds[0] || fd == g_rw_fds[1] || fd == g_rw_fds[2] || fd == g_rw_fds[3]); }
+
+KYTY_SYSV_ABI int64_t ShimRead(int fd, void* buf, uint64_t n) {
+	if (IsRwFd(fd)) {
+		const int64_t r = ::read(fd, buf, n);
+		static int    c = 0;
+		if (c++ < 60) {
+			LM_LOG("host: kernel-pipe read fd %d, %llu bytes -> %lld", fd, static_cast<unsigned long long>(n), static_cast<long long>(r));
+		}
+		return r;
+	}
+	static auto real = RealImport<int64_t(KYTY_SYSV_ABI*)(int, void*, uint64_t)>("read");
+	return real != nullptr ? real(fd, buf, n) : -1;
+}
+KYTY_SYSV_ABI int64_t ShimWrite(int fd, const void* buf, uint64_t n) {
+	if (IsRwFd(fd)) {
+		const int64_t r = ::write(fd, buf, n);
+		static int    c = 0;
+		if (c++ < 60) {
+			LM_LOG("host: kernel-pipe write fd %d, %llu bytes -> %lld", fd, static_cast<unsigned long long>(n), static_cast<long long>(r));
+		}
+		return r;
+	}
+	static auto real = RealImport<int64_t(KYTY_SYSV_ABI*)(int, const void*, uint64_t)>("write");
+	return real != nullptr ? real(fd, buf, n) : -1;
+}
+
+// The payload-args "dlsym": int dlsym(int handle, const char* name, void** out). Names are looked up like the loader's own imports.
+KYTY_SYSV_ABI int ShimPayloadDlsym(int handle, const char* name, void** out) {
+	uint64_t v = 0;
+	if (name != nullptr) {
+		const std::string n = name;
+		v                   = (n == "sceKernelDlsym") ? reinterpret_cast<uint64_t>(&ShimPayloadDlsym) : ShimFor(n);
+		if (v == 0 && g_host_symbols != nullptr) {
+			const std::string nid = NidOfName(n);
+			const SymbolRecord* sr = g_host_symbols->FindByNid(nid, SymbolType::Func);
+			if (sr == nullptr) {
+				sr = g_host_symbols->FindByNid(nid, SymbolType::Object);
+			}
+			v = sr != nullptr ? sr->vaddr : 0;
+		}
+		if (v == 0) {
+			v = reinterpret_cast<uint64_t>(dlsym(RTLD_DEFAULT, name));
+		}
+	}
+	static int logged = 0;
+	if (logged++ < 80) {
+		LM_LOG("host: dlsym(%d, %s) -> %s", handle, name != nullptr ? name : "(null)", v != 0 ? "found" : "NOT FOUND");
+	}
+	if (v == 0 || out == nullptr) {
+		return -1;
+	}
+	*out = reinterpret_cast<void*>(v);
+	return 0;
+}
+
+// The console's debug service listens on port 744, which a normal Linux user cannot open: the loader's connect is pointed at
+// 127.0.0.1:40744 instead (the observer below listens there).
+constexpr uint16_t kDebugPortHost = 40744;
+using ConnectFn                   = int(KYTY_SYSV_ABI*)(int, const void*, uint32_t);
+KYTY_SYSV_ABI int ShimConnect(int fd, const void* sa, uint32_t len) {
+	static ConnectFn real = nullptr;
+	if (real == nullptr && g_host_symbols != nullptr) {
+		const SymbolRecord* sr = g_host_symbols->FindByNid(NidOfName("connect"), SymbolType::Func);
+		real                   = sr != nullptr ? reinterpret_cast<ConnectFn>(sr->vaddr) : nullptr;
+	}
+	uint8_t copy[128] = {};
+	if (sa != nullptr && len >= 8 && len <= sizeof(copy)) {
+		std::memcpy(copy, sa, len);
+		if (copy[1] == 2 && copy[2] == 0x02 && copy[3] == 0xe8) { // AF_INET, port 744
+			copy[2] = kDebugPortHost >> 8;
+			copy[3] = kDebugPortHost & 0xff;
+			LM_LOG("host: connect to the debug service (744) -> 127.0.0.1:%u", kDebugPortHost);
+		}
+		sa = copy;
+	}
+	return real != nullptr ? real(fd, sa, len) : -1;
+}
+
+uint64_t ShimFor(const std::string& n) {
+	struct E {
+		const char* name;
+		uint64_t    addr;
+	};
+	const E table[] = {
+	    {"sysctl", reinterpret_cast<uint64_t>(&ShimSysctl)},
+	    {"sysctlbyname", reinterpret_cast<uint64_t>(&ShimSysctlbyname)},
+	    {"sceKernelSendNotificationRequest", reinterpret_cast<uint64_t>(&ShimNotify)},
+	    {"__inet_pton", reinterpret_cast<uint64_t>(&ShimInetPton)},
+	    {"__inet_aton", reinterpret_cast<uint64_t>(&ShimInetAton)},
+	    {"__inet_ntoa", reinterpret_cast<uint64_t>(&ShimInetNtoa)},
+	    {"localtime_s", reinterpret_cast<uint64_t>(&ShimLocaltimeS)},
+	    {"__isfinite", reinterpret_cast<uint64_t>(&ShimIsfinite)},
+	    {"__isfinitef", reinterpret_cast<uint64_t>(&ShimIsfinitef)},
+	    {"__isnormalf", reinterpret_cast<uint64_t>(&ShimIsnormalf)},
+	    {"__fpclassifyd", reinterpret_cast<uint64_t>(&ShimFpclassifyd)},
+	    {"ioctl", reinterpret_cast<uint64_t>(&ShimIoctl)},
+	    {"connect", reinterpret_cast<uint64_t>(&ShimConnect)},
+	    {"read", reinterpret_cast<uint64_t>(&ShimRead)},
+	    {"write", reinterpret_cast<uint64_t>(&ShimWrite)},
+	    {"getpid", g_syscall_stub},
+	    {"__isthreaded", reinterpret_cast<uint64_t>(&g_shim_isthreaded)},
+	    {"__stderrp", reinterpret_cast<uint64_t>(&g_shim_stderrp)},
+	};
+	for (const auto& e: table) {
+		if (n == e.name) {
+			return e.addr;
+		}
+	}
+	return 0;
+}
+
+// Observe-only stand-in for the console debug service (ps5debug, port 744): accepts the loader's connection and logs what it sends.
+void DebugServiceObserver() {
+	const int ls = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (ls < 0) {
+		LM_LOG("host: debug service: socket failed");
+		return;
+	}
+	int one = 1;
+	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	sockaddr_in a {};
+	a.sin_family      = AF_INET;
+	a.sin_port        = htons(kDebugPortHost);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(ls, 4) != 0) {
+		LM_LOG("host: debug service: cannot listen on 127.0.0.1:%u (port in use?)", kDebugPortHost);
+		::close(ls);
+		return;
+	}
+	LM_LOG("host: debug service (observe only) listening on 127.0.0.1:%u (the loader's port 744 is redirected here)", kDebugPortHost);
+	int lines = 0;
+	for (;;) {
+		const int c = ::accept(ls, nullptr, nullptr);
+		if (c < 0) {
+			return;
+		}
+		LM_LOG("host: debug service: loader connected");
+		uint8_t buf[512];
+		for (;;) {
+			const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+			if (n <= 0) {
+				break;
+			}
+			if (lines++ < 120) {
+				char hex[3 * 48 + 1] = {};
+				for (ssize_t i = 0; i < n && i < 48; i++) {
+					std::snprintf(hex + i * 3, 4, "%02x ", buf[i]);
+				}
+				LM_LOG("host: debug service: %zd bytes: %s%s", n, hex, n > 48 ? "..." : "");
+			}
+		}
+		LM_LOG("host: debug service: loader disconnected");
+		::close(c);
+	}
+}
+uint64_t g_host_unresolved_calls = 0;
+std::vector<std::string> g_host_stub_names;
+
+KYTY_SYSV_ABI uint64_t HostUnresolvedStub(uint64_t idx) {
+	g_host_unresolved_calls++;
+	static int logged = 0;
+	if (logged < 64) {
+		logged++;
+		LM_LOG("host: call to unresolved import #%llu (%s)", static_cast<unsigned long long>(idx),
+		       idx < g_host_stub_names.size() ? g_host_stub_names[idx].c_str() : "?");
+	}
+	return 0;
+}
+
+// A tiny thunk: mov edi, idx; mov rax, HostUnresolvedStub; jmp rax
+uint64_t MakeHostStub(uint64_t idx, uint64_t* page, uint64_t* off) {
+	constexpr uint64_t kPageSize = 0x10000;
+	if (*page == 0 || *off + 32 > kPageSize) {
+		*page = Libs::LibKernel::Memory::AllocateRuntimeMemory(0, kPageSize, Common::VirtualMemory::Mode::ExecuteReadWrite, "leonida_host_stubs");
+		*off  = 0;
+		if (*page == 0) {
+			return 0;
+		}
+	}
+	uint8_t* c = reinterpret_cast<uint8_t*>(*page + *off);
+	*off += 32;
+	const uint64_t target = reinterpret_cast<uint64_t>(HostUnresolvedStub);
+	c[0]                  = 0xbf; // mov edi, imm32
+	const uint32_t i32    = static_cast<uint32_t>(idx);
+	std::memcpy(c + 1, &i32, 4);
+	c[5] = 0x48;
+	c[6] = 0xb8; // mov rax, imm64
+	std::memcpy(c + 7, &target, 8);
+	c[15] = 0xff;
+	c[16] = 0xe0; // jmp rax
+	return reinterpret_cast<uint64_t>(c);
+}
+
+void HostPlainElf(const char* path, SymbolDatabase* symbols) {
+	g_host_symbols = symbols;
+	g_syscall_stub = MakeSyscallStub();
+	std::ifstream in(path, std::ios::binary);
+	std::vector<uint8_t> f((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	if (f.size() < sizeof(Ehdr)) {
+		LM_LOG("host: cannot read %s", path);
+		return;
+	}
+	Ehdr eh {};
+	std::memcpy(&eh, f.data(), sizeof(eh));
+	if (std::memcmp(eh.ident, "\x7f" "ELF", 4) != 0 || eh.ident[4] != 2 || eh.machine != 62 || eh.phoff + uint64_t(eh.phnum) * sizeof(Phdr) > f.size()) {
+		LM_LOG("host: %s is not a 64-bit x86-64 ELF", path);
+		return;
+	}
+	std::vector<Phdr> ph(eh.phnum);
+	std::memcpy(ph.data(), f.data() + eh.phoff, ph.size() * sizeof(Phdr));
+	uint64_t top = 0;
+	for (const auto& p: ph) {
+		if (p.type == PT_LOAD && p.vaddr + p.memsz > top) {
+			top = p.vaddr + p.memsz;
+		}
+	}
+	const uint64_t span = AlignUp(top, kPage);
+	const uint64_t base = Libs::LibKernel::Memory::AllocateRuntimeMemory(0, span, Common::VirtualMemory::Mode::ExecuteReadWrite, "leonida_host");
+	if (base == 0) {
+		LM_LOG("host: no room for 0x%llx bytes", static_cast<unsigned long long>(span));
+		return;
+	}
+	std::memset(reinterpret_cast<void*>(base), 0, span);
+	for (const auto& p: ph) {
+		if (p.type == PT_LOAD && p.offset + p.filesz <= f.size()) {
+			std::memcpy(reinterpret_cast<void*>(base + p.vaddr), f.data() + p.offset, p.filesz);
+		}
+	}
+	uint64_t rela = 0, relasz = 0, jmprel = 0, pltrelsz = 0, symtab = 0, strtab = 0;
+	for (const auto& p: ph) {
+		if (p.type != PT_DYNAMIC) {
+			continue;
+		}
+		for (const auto* d = reinterpret_cast<const Dyn*>(base + p.vaddr); d->tag != 0; ++d) {
+			switch (d->tag) {
+				case 7: rela = d->val; break;
+				case 8: relasz = d->val; break;
+				case 23: jmprel = d->val; break;
+				case 2: pltrelsz = d->val; break;
+				case 6: symtab = d->val; break;
+				case 5: strtab = d->val; break;
+				default: break;
+			}
+		}
+	}
+	LM_LOG("host: mapped %s at 0x%llx, size 0x%llx, rela %llu, plt %llu", path, static_cast<unsigned long long>(base),
+	       static_cast<unsigned long long>(span), static_cast<unsigned long long>(relasz / 24), static_cast<unsigned long long>(pltrelsz / 24));
+	struct Sym {
+		uint32_t name;
+		uint8_t  info, other;
+		uint16_t shndx;
+		uint64_t value, size;
+	};
+	size_t   n_rel = 0, n_kyty = 0, n_host = 0, n_stub = 0, n_other = 0, n_shim = 0;
+	uint64_t stub_page = 0, stub_off = 0;
+	std::vector<std::string> stubbed;
+	auto apply = [&](const Rela* r, uint64_t count) {
+		for (uint64_t i = 0; i < count; i++) {
+			const uint32_t type = static_cast<uint32_t>(r[i].info & 0xffffffffull);
+			const uint32_t si   = static_cast<uint32_t>(r[i].info >> 32);
+			const uint64_t at   = base + r[i].offset;
+			if (type == 8) { // R_X86_64_RELATIVE
+				Put64(at, base + static_cast<uint64_t>(r[i].addend));
+				n_rel++;
+			} else if (type == 1 || type == 6 || type == 7) { // 64, GLOB_DAT, JUMP_SLOT
+				const auto* sy = reinterpret_cast<const Sym*>(base + symtab) + si;
+				if (sy->shndx != 0) { // defined in the payload itself
+					Put64(at, base + sy->value + (type == 1 ? static_cast<uint64_t>(r[i].addend) : 0));
+					n_rel++;
+					continue;
+				}
+				const std::string name = reinterpret_cast<const char*>(base + strtab + sy->name);
+				uint64_t          v    = ShimFor(name);
+				if (v != 0) {
+					n_shim++;
+				}
+				if (v == 0 && symbols != nullptr) {
+					const std::string nid = NidOfName(name);
+					const SymbolRecord* sr = symbols->FindByNid(nid, SymbolType::Func);
+					if (sr == nullptr) {
+						sr = symbols->FindByNid(nid, SymbolType::Object);
+					}
+					if (sr != nullptr) {
+						v = sr->vaddr;
+						n_kyty++;
+					}
+				}
+				if (v == 0) {
+					void* h = dlsym(RTLD_DEFAULT, name.c_str());
+					if (h != nullptr) {
+						v = reinterpret_cast<uint64_t>(h);
+						n_host++;
+					}
+				}
+				if (v == 0) {
+					g_host_stub_names.push_back(name);
+					v = MakeHostStub(g_host_stub_names.size() - 1, &stub_page, &stub_off);
+					stubbed.push_back(name);
+					n_stub++;
+				}
+				Put64(at, v + (type == 1 ? static_cast<uint64_t>(r[i].addend) : 0));
+			} else {
+				n_other++;
+			}
+		}
+	};
+	if (rela != 0) {
+		apply(reinterpret_cast<const Rela*>(base + rela), relasz / sizeof(Rela));
+	}
+	if (jmprel != 0) {
+		apply(reinterpret_cast<const Rela*>(base + jmprel), pltrelsz / sizeof(Rela));
+	}
+	LM_LOG("host: relocations: %zu relative/local, %zu from Kyty's tables, %zu from the host C library, %zu shims, %zu unresolved (stubbed), %zu other types",
+	       n_rel, n_kyty, n_host, n_shim, n_stub, n_other);
+	std::string line;
+	for (const auto& m: stubbed) {
+		if (line.size() + m.size() > 170) {
+			LM_LOG("host: unresolved: %s", line.c_str());
+			line.clear();
+		}
+		line += (line.empty() ? "" : ", ") + m;
+	}
+	if (!line.empty()) {
+		LM_LOG("host: unresolved: %s", line.c_str());
+	}
+	if (EnvU64("KYTY_LEONIDA_HOST_START", 0) == 0) {
+		LM_LOG("host: not started (set KYTY_LEONIDA_HOST_START=1 to run it)");
+		return;
+	}
+	// The payload entry takes one argument: a pointer to the payload-args block (first field: a dlsym-like lookup; left empty here).
+	static uint64_t args[64] = {};
+	static int      payload_out = 0;
+	static int      rwpipe[2], rwpair[2];
+	if (::pipe(rwpipe) != 0 || ::pipe(rwpair) != 0) {
+		LM_LOG("host: cannot create the kernel-access pipes");
+		return;
+	}
+	g_rw_fds[0] = rwpipe[0];
+	g_rw_fds[1] = rwpipe[1];
+	g_rw_fds[2] = rwpair[0];
+	g_rw_fds[3] = rwpair[1];
+	for (int fd: g_rw_fds) {
+		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); // a read with nothing behind it fails instead of hanging
+	}
+	const uint64_t arena = Libs::LibKernel::Memory::AllocateRuntimeMemory(0, 0x400000, Common::VirtualMemory::Mode::ReadWrite, "leonida_host_kernel");
+	if (arena == 0) {
+		LM_LOG("host: no room for the stand-in kernel arena");
+		return;
+	}
+	std::memset(reinterpret_cast<void*>(arena), 0, 0x400000);
+	args[0] = reinterpret_cast<uint64_t>(&ShimPayloadDlsym); // dlsym
+	args[1] = reinterpret_cast<uint64_t>(rwpipe);            // rwpipe
+	args[2] = reinterpret_cast<uint64_t>(rwpair);            // rwpair
+	args[3] = arena + 0x1000;                                // kpipe_addr: inside a zeroed stand-in arena
+	args[4] = arena + 0x200000;                              // kdata_base: the same
+	args[5] = reinterpret_cast<uint64_t>(&payload_out);      // payloadout
+	LM_LOG("host: start-up block: rwpipe %d/%d, rwpair %d/%d, kpipe 0x%llx, kdata 0x%llx, reported firmware 0x%llx", rwpipe[0], rwpipe[1], rwpair[0], rwpair[1],
+	       static_cast<unsigned long long>(args[3]), static_cast<unsigned long long>(args[4]), static_cast<unsigned long long>(g_fake_fw));
+	std::thread(DebugServiceObserver).detach();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	Libs::LibKernel::Pthread th = nullptr;
+	const int rc = Libs::LibKernel::PthreadCreate(&th, nullptr, reinterpret_cast<Libs::LibKernel::pthread_entry_func_t>(base + eh.entry), args, "leonida_host_loader");
+	LM_LOG("host: started the loader entry 0x%llx on a guest thread (rc %d)", static_cast<unsigned long long>(base + eh.entry), rc);
+}
+
 bool MapImage(const std::vector<uint8_t>& f) {
+	g_sealed = std::search(f.begin(), f.end(), std::begin(".leonida_seal"), std::end(".leonida_seal") - 1) != f.end();
 	if (f.size() < sizeof(Ehdr)) {
 		LM_LOG("menu file too small");
 		return false;
@@ -833,6 +1520,12 @@ void KYTY_SYSV_ABI ScriptPre(uint64_t /*rdi*/) {
 	if (c == 1) {
 		__atomic_store_n(reinterpret_cast<uint64_t*>(kMenuBase + g_lay.guardVar), tcb, __ATOMIC_RELAXED);
 	}
+	if (g_sealed) {
+		// Sealed menu: its code is left untouched, so its own thread check (cmp qword [rbx-0x180],0) has to see what the
+		// console's TLS holds on the script thread: non-zero there, zero everywhere else.
+		const uint64_t chosen = __atomic_load_n(reinterpret_cast<uint64_t*>(kMenuBase + g_lay.guardVar), __ATOMIC_RELAXED);
+		__atomic_store_n(reinterpret_cast<uint64_t*>(tcb - 0x180), tcb == chosen ? 1ull : 0ull, __ATOMIC_RELAXED);
+	}
 	if ((c & 0x3ff) == 0) {
 		uint64_t best = 0, best_n = 0;
 		for (auto& t: g_tc) {
@@ -854,6 +1547,11 @@ void KYTY_SYSV_ABI ScriptPre(uint64_t /*rdi*/) {
 bool PatchMenuGuard() {
 	if (EnvU64("KYTY_LEONIDA_NO_GUARD_PATCH", 0) != 0) {
 		LM_LOG("menu thread check left as is (KYTY_LEONIDA_NO_GUARD_PATCH)");
+		return false;
+	}
+	if (g_sealed && EnvU64("KYTY_LEONIDA_FORCE_GUARD_PATCH", 0) == 0) {
+		Put64(kMenuBase + g_lay.guardVar, 0);
+		LM_LOG("menu is sealed: its code is left unmodified; the script thread is marked through its TLS value instead");
 		return false;
 	}
 	static const uint8_t want_cmp[8] = {0x48, 0x83, 0xbb, 0x80, 0xfe, 0xff, 0xff, 0x00};
@@ -1164,6 +1862,34 @@ void HelperThread() {
 	}
 }
 
+// Diagnostic for sealed menus (v0.7+): dumps the menu image, the state block and the control region to
+// ~/.config/KytyPS5-Beta/leonida-dump/<tag>-*.bin so they can be compared offline with the pristine file. Taken once right after
+// the loader has set everything up ("load") and once later in the run ("late"). KYTY_LEONIDA_DUMP=0 turns it off.
+uint64_t g_zeros = 0;
+
+void DumpDiag(const char* tag) {
+	namespace fs = std::filesystem;
+	const char* home = std::getenv("HOME");
+	if (home == nullptr || *home == '\0') {
+		return;
+	}
+	const fs::path dir = fs::path(home) / ".config/KytyPS5-Beta/leonida-dump";
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const auto put = [&](const char* name, uint64_t addr, uint64_t n) {
+		if (addr == 0) {
+			return;
+		}
+		std::ofstream o(dir / (std::string(tag) + "-" + name + ".bin"), std::ios::binary | std::ios::trunc);
+		o.write(reinterpret_cast<const char*>(addr), static_cast<std::streamsize>(n));
+	};
+	put("image", kMenuBase, g_span);
+	put("state", g_block, 0x1000);
+	put("control", kCtrlBase, 0x11000);
+	put("zeros", g_zeros, 0x10000);
+	LM_LOG("diagnostic dump '%s' written to %s", tag, dir.string().c_str());
+}
+
 void HookThread(uint64_t game_base, uint64_t game_size) {
 	const uint64_t timeout_ms = EnvU64("KYTY_LEONIDA_TIMEOUT_MS", 300000);
 	const uint64_t delay_ms   = EnvU64("KYTY_LEONIDA_DELAY_MS", 0);
@@ -1360,6 +2086,10 @@ bool WantsLowBase() {
 	return IsGtaVi() && !FindMenuFile(false).empty();
 }
 
+void HostStandardElf(const char* path, SymbolDatabase* symbols) {
+	HostPlainElf(path, symbols);
+}
+
 void Install(Program* main_program, SymbolDatabase* symbols) {
 	if (!IsGtaVi()) {
 		return;
@@ -1399,6 +2129,9 @@ void Install(Program* main_program, SymbolDatabase* symbols) {
 
 	std::ifstream in(path, std::ios::binary);
 	std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	if (EnvU64("KYTY_LEONIDA_PROBE_LOADER", 0) != 0) {
+		ProbeLoaderImports(file, symbols);
+	}
 	if (file.empty()) {
 		LM_LOG("cannot read %s", path.c_str());
 		return;
@@ -1502,6 +2235,7 @@ void Install(Program* main_program, SymbolDatabase* symbols) {
 	*reinterpret_cast<uint32_t*>(zeros + 0xfca0) = 0x31544448u; // "HDT1"
 	Put64(kMenuBase + g_lay.flag, block);
 	g_block = block;
+	g_zeros = zeros;
 	LM_LOG("state block at 0x%llx, zero region at 0x%llx (control +0x0)", static_cast<unsigned long long>(block),
 	       static_cast<unsigned long long>(zeros));
 
@@ -1512,6 +2246,38 @@ void Install(Program* main_program, SymbolDatabase* symbols) {
 	std::thread(HelperThread).detach();
 
 	std::thread(HookThread, main_program->base_vaddr, main_program->mapped_size).detach();
+
+	if (g_sealed && EnvU64("KYTY_LEONIDA_DUMP", 1) != 0) {
+		DumpDiag("load");
+		// Later dumps ("late1", "late2", ...): one as soon as the menu's failure value (open+0x3c) turns non-zero, and one
+		// whenever the file ~/.config/KytyPS5-Beta/leonida-dump/now appears (it is removed once the dump is written).
+		std::thread([]() {
+			namespace fs = std::filesystem;
+			const char* home = std::getenv("HOME");
+			if (home == nullptr || *home == '\0') {
+				return;
+			}
+			const fs::path trigger = fs::path(home) / ".config/KytyPS5-Beta/leonida-dump/now";
+			int            n       = 0;
+			bool           bad_done = false;
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
+				const uint32_t bad = *reinterpret_cast<volatile uint32_t*>(kMenuBase + g_lay.open + 0x3c);
+				std::error_code ec;
+				const bool      asked = fs::exists(trigger, ec);
+				if (n < 4 && (asked || (!bad_done && bad != 0))) {
+					if (asked) {
+						fs::remove(trigger, ec);
+					}
+					if (bad != 0) {
+						bad_done = true;
+					}
+					const std::string tag = "late" + std::to_string(++n);
+					DumpDiag(tag.c_str());
+				}
+			}
+		}).detach();
+	}
 }
 
 } // namespace Loader::ModMenu

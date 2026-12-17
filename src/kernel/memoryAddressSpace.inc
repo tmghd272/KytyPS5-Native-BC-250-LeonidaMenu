@@ -267,6 +267,11 @@ public:
 	}
 
 #if KYTY_GEM_BACKING_SUPPORTED
+	// KYTY_AMM_WINMAP: a protection change inside a window (WinCpuProtect; 0: no window there, mprotect as before).
+	int WinProtect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) const {
+		return m_gem != nullptr ? m_gem->WinCpuProtect(vaddr, size, GetProtect(mode)) : 0;
+	}
+
 	// Between BeginUnbindBatch and EndUnbindBatch (same thread; the caller holds the memory locks throughout and frees
 	// nothing another mapping could reuse before EndUnbindBatch) Unmap only collects its range, and EndUnbindBatch
 	// unmaps each run of adjacent ranges with one placeholder mmap and one UnbindView. KYTY_AMM_UNBIND_BATCH=0: off.
@@ -306,7 +311,13 @@ private:
 	void UnmapRun(uint64_t vaddr, uint64_t size) {
 		// Replace only the requested range so concurrent accesses and GPU watch
 		// protections on the surviving mappings remain intact.
+#if KYTY_GEM_BACKING_SUPPORTED
+		// KYTY_AMM_WINMAP: inside a window the CPU side is a window UNMAP instead (WinCpuUnmap; 0: no window there).
+		const int win = m_gem != nullptr ? m_gem->WinCpuUnmap(vaddr, size) : 0;
+		EXIT_IF(win < 0 || (win == 0 && !UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size)));
+#else
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size));
+#endif
 		ClearPages(vaddr, size);
 #if KYTY_GEM_BACKING_SUPPORTED
 		if (m_gem != nullptr) {
@@ -565,6 +576,25 @@ private:
 	std::array<std::atomic<std::atomic<uint32_t>*>, BucketCount> m_pages {};
 };
 
+#if KYTY_GEM_BACKING_SUPPORTED
+// The fault handler cannot take a memory lock or borrow g_guest_address_space
+// during shutdown. Pin the published backing only for the lock-free retry check.
+// Sequential consistency orders the second load against teardown's exchange.
+static std::atomic<Libs::Graphics::NativeGpu::GemBacking*> g_window_fault_backing {nullptr};
+static std::atomic<uint32_t> g_window_fault_readers {0};
+
+static bool RetryWindowFault(uint64_t addr) noexcept {
+	if (g_window_fault_backing.load() == nullptr) {
+		return false;
+	}
+	g_window_fault_readers.fetch_add(1);
+	const auto* gem = g_window_fault_backing.load();
+	const bool retry = gem != nullptr && gem->WinFaultRetry(addr);
+	g_window_fault_readers.fetch_sub(1);
+	return retry;
+}
+#endif
+
 // Callers change it with the state lock held exclusively and query it under the operation lock or
 // the state lock. TryWriteBacking, CopySparseMemory and ProtectTransient take the state lock shared
 // themselves.
@@ -578,9 +608,50 @@ public:
 #endif
 		ReserveGuestRegions();
 		m_backing = new GuestBackingStore(backing_size);
+#if KYTY_GEM_BACKING_SUPPORTED
+		// KYTY_AMM_WINMAP: the extended (AMM) range gets DRM_IOCTL_AMDGPU_BC250_WINMAP windows over its placeholder. Only
+		// that range: the low ones mix private commits (flexible memory, code, stacks), which a window cannot hold.
+		if (auto* gem = m_backing->Gem(); gem != nullptr && Libs::Graphics::NativeGpu::GemBacking::WinMapMode() != 0) {
+			if (Owns(kExtendedMemoryBase, kExtendedMemorySize)) {
+				if (gem->EnableWindows(kExtendedMemoryBase, kExtendedMemorySize)) {
+					g_window_fault_backing.store(gem);
+				}
+			} else {
+				std::fprintf(stderr, "[amm-winmap] off: the extended guest range is not one reserved placeholder\n");
+			}
+		}
+		// KYTY_DMEM_WINMAP: windows over the explicit direct-memory ranges now, before the title runs, after the AMM ones
+		// (they share the budget). PRT apertures get theirs when the title sets them (OpenDmemWindows).
+		if (auto* gem = m_backing->Gem(); gem != nullptr && Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode() != 0) {
+			namespace WM = Libs::Graphics::NativeGpu::WinMap;
+			std::array<WM::Range, WM::kMaxRanges> ranges {};
+			char                                  why[160] = {};
+			const char*                           env      = std::getenv("KYTY_DMEM_WINMAP_RANGES");
+			const int                             n        = WM::ParseRanges(env, &ranges, why, sizeof(why));
+			if (n < 0) {
+				std::fprintf(stderr, "[dmem-winmap] KYTY_DMEM_WINMAP_RANGES=\"%s\" not used: %s\n", env, why);
+			}
+			std::fprintf(stderr, "[dmem-winmap] on (mode %d): %d explicit range(s) from KYTY_DMEM_WINMAP_RANGES; PRT apertures get windows when "
+			                     "the title sets them\n",
+			             Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode(), n > 0 ? n : 0);
+			for (int i = 0; i < n; i++) {
+				char label[32];
+				std::snprintf(label, sizeof(label), "range %d", i + 1);
+				OpenDmemWindows(ranges[i].base, ranges[i].size, label);
+			}
+		}
+#endif
 	}
 
 	~GuestAddressSpace() {
+#if KYTY_GEM_BACKING_SUPPORTED
+		auto* gem = m_backing->Gem();
+		if (gem != nullptr && g_window_fault_backing.compare_exchange_strong(gem, nullptr)) {
+			while (g_window_fault_readers.load() != 0) {
+				::sched_yield();
+			}
+		}
+#endif
 		delete m_backing;
 		m_backing = nullptr;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -624,6 +695,57 @@ public:
 
 #if KYTY_GEM_BACKING_SUPPORTED
 	[[nodiscard]] Libs::Graphics::NativeGpu::GemBacking* Gem() const { return m_backing->Gem(); }
+
+	// KYTY_DMEM_WINMAP: windows over direct-memory range [base, base + size) while the budget lasts; each takes the CPU
+	// side only where its range is one empty placeholder now (WindowRangeEmpty). Before the title runs, or under the
+	// memory operation lock (sceKernelSetPrtAperture), so no mapping call changes the range meanwhile. Windows opened.
+	uint32_t OpenDmemWindows(uint64_t base, uint64_t size, const char* label) {
+		auto* gem = m_backing->Gem();
+		if (gem == nullptr || Libs::Graphics::NativeGpu::GemBacking::DmemWinMapMode() == 0) {
+			return 0;
+		}
+		// DMEM cannot implicitly opt into the extended AMM range.
+		constexpr uint64_t low_end = 1ull << 40u;
+		if (base < 0x10000 || base >= low_end || size > low_end - base) {
+			std::fprintf(stderr, "[dmem-winmap] %s outside low guest memory, skipped\n", label);
+			return 0;
+		}
+		const auto opened = gem->AddDmemWindows(base, size, label, [this](uint64_t va, uint64_t len, char* why, size_t why_size) {
+			return WindowRangeEmpty(va, len, why, why_size);
+		});
+		if (opened != 0) {
+			g_window_fault_backing.store(gem);
+		}
+		return opened;
+	}
+
+	// True when [vaddr, vaddr + size) lies in one reserved guest placeholder and holds no guest mapping (direct view or
+	// private commit), so a window's mmap MAP_FIXED over it destroys nothing. `why` gets the reason for false. Under the
+	// operation lock or the state lock (m_mapped).
+	bool WindowRangeEmpty(uint64_t vaddr, uint64_t size, char* why, size_t why_size) const {
+		if (!Owns(vaddr, size)) {
+			std::snprintf(why, why_size, "not inside one reserved guest placeholder");
+			return false;
+		}
+		auto it = m_mapped.upper_bound(vaddr);
+		if (it != m_mapped.begin()) {
+			--it;
+		}
+		uint64_t first = 0;
+		uint64_t count = 0;
+		for (; it != m_mapped.end() && it->second.vaddr < vaddr + size; ++it) {
+			if (it->second.vaddr + it->second.size > vaddr) {
+				first = count == 0 ? it->second.vaddr : first;
+				count++;
+			}
+		}
+		if (count != 0) {
+			std::snprintf(why, why_size, "range not empty: %llu guest mapping(s), the first at 0x%llx", static_cast<unsigned long long>(count),
+			              static_cast<unsigned long long>(first));
+			return false;
+		}
+		return true;
+	}
 #endif
 
 	bool ZeroBacking(uint64_t backing_offset, uint64_t size) {
@@ -786,6 +908,12 @@ public:
 		AddMappedUnlocked(vaddr, size, MappingType::Private);
 		return true;
 #else
+#if KYTY_GEM_BACKING_SUPPORTED
+		// A window holds only buffer pieces: the windows a private commit goes into give their CPU side up first.
+		if (auto* gem = m_backing->Gem(); gem != nullptr) {
+			gem->WinEjectRange(vaddr, size, Libs::Graphics::NativeGpu::WinMap::kEjectCommit);
+		}
+#endif
 		if (VirtualMemory::Protect(vaddr, size, host_mode)) {
 			AddMappedUnlocked(vaddr, size, MappingType::Private);
 			return true;
@@ -894,6 +1022,14 @@ private:
 			if (range_start >= range_end) {
 				continue;
 			}
+#if KYTY_GEM_BACKING_SUPPORTED
+			if (const int win = m_backing->WinProtect(range_start, range_end - range_start, mode); win != 0) {
+				if (win < 0) {
+					return false;
+				}
+				continue;
+			}
+#endif
 			if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
 				return false;
 			}

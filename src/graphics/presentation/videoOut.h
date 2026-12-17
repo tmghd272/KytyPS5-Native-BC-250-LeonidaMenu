@@ -35,6 +35,7 @@ public:
 	int  SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index, int flip_mode,
 	                       int64_t flip_arg, uint64_t& request_id);
 	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
+	bool PrepareFlipAhead(uint32_t ctx, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
 	// `on_gpu_thread`: the GPU thread waits (PrepareVideoOutFlip), where a port full of CPU flips
 	// that only it can prepare is a deadlock; another thread just waits.

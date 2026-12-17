@@ -9,6 +9,9 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include <bit>
 #include <algorithm>
 #include <atomic>
@@ -17,19 +20,29 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics::NativeGpu {
 #if KYTY_GEM_BACKING_SUPPORTED
 namespace {
-// Patched shaders go into one arena mapped for the GPU at the title's first shader, before its GPU work: a mapping made
-// when a shader is created is not there yet for a KFD queue's dispatch (a userptr's pages are bound by the next CS
-// job that lists it, and the KFD queue has none: VM fault on the first instruction fetch, VMID 8).
+// Patched shaders go into one arena that the GPU reaches from the title's first shader on: a userptr mapping made
+// when a shader is created is not there yet for a KFD queue's dispatch (its pages are bound by the next CS job that
+// lists it, and the KFD queue has none: VM fault on the first instruction fetch, VMID 8). The arena is an always-valid
+// buffer (GemBacking::BindOwnBuffer), resident without being listed.
 // KYTY_NATIVE_GPU_SHADER_ARENA_MIB sizes it (default 32, 0 = a mapping per shader as before).
 struct ShaderArena {
 	uint64_t base = 0, size = 0, used = 0;
 };
+// MastaG 661357a4: explicit PS5 adjusted sample/gather forms, not a blanket opcode mask.
+// This experiment remains opt-in: ordinary sampling is not a proven equivalent.
+bool IsSampleAdjustOpcode(uint32_t op) {
+    static constexpr uint8_t adjusted[] = {
+        0xa0, 0xa1, 0xa5, 0xa6, 0xa8, 0xa9, 0xad, 0xae, 0xb0, 0xb1, 0xb5, 0xb6, 0xb8, 0xb9, 0xbd, 0xbe,
+        0xc0, 0xc1, 0xc5, 0xc6, 0xc8, 0xc9, 0xcd, 0xce, 0xd0, 0xd1, 0xd5, 0xd6, 0xd8, 0xd9, 0xdd, 0xde};
+    return std::find(std::begin(adjusted), std::end(adjusted), op) != std::end(adjusted);
+}
 ShaderArena& Arena() {
 	static ShaderArena arena;
 	return arena;
@@ -45,8 +58,11 @@ void ArenaInit(GemBacking* gem) {
 			refused++;
 			continue;
 		}
+		// A buffer of its own, resident at once; a userptr range (bound by the next CS job that lists it) only where
+		// blocks are not always-valid buffers.
+		const bool own = gem->BindOwnBuffer(candidate, size);
 		std::memset(reinterpret_cast<void*>(candidate), 0, size);
-		if (!gem->BindExternal(candidate, size, false)) {
+		if (!own && !gem->BindExternal(candidate, size, false)) {
 			gem->UnbindExternal(candidate, size);
 			Common::VirtualMemory::Free(candidate, size);
 			refused = 1000;
@@ -54,32 +70,78 @@ void ArenaInit(GemBacking* gem) {
 		}
 		Arena().base = candidate;
 		Arena().size = size;
-		std::fprintf(stderr, "native shader: patched shaders go to an arena at %p, %llu MiB (KYTY_NATIVE_GPU_SHADER_ARENA_MIB)\n",
-		             reinterpret_cast<void*>(candidate), static_cast<unsigned long long>(mib));
+		std::fprintf(stderr, "native shader: patched shaders go to an arena at %p, %llu MiB, %s (KYTY_NATIVE_GPU_SHADER_ARENA_MIB)\n",
+		             reinterpret_cast<void*>(candidate), static_cast<unsigned long long>(mib), own ? "a buffer of its own" : "a userptr range");
 		return;
 	}
 	std::fprintf(stderr, "native shader: no arena for patched shaders, each gets its own mapping (%u)\n", refused);
 }
+// Patched copy -> the code hash of the title's shader it was made from (NativePatchedShaderHash). One original per
+// copy is enough: copies are shared only by originals with the same code.
+std::mutex                             g_original_mutex;
+std::unordered_map<uint64_t, uint64_t> g_original_hash;
+// FNV-1a 64 over the first 64 dwords at `code` (nativeUpscaler.cpp CodeHash64, nativePassCapture.cpp CodeHash): from
+// the copy already made of the shader where it is that long, else read past its end as those do; 0 when unreadable.
+uint64_t OriginalHash(uint64_t code, const std::vector<uint32_t>& original) {
+	uint32_t w[64] {};
+	if (original.size() >= 64) {
+		std::memcpy(w, original.data(), sizeof(w));
+	} else {
+		iovec local {w, sizeof(w)}, remote {reinterpret_cast<void*>(code), sizeof(w)};
+		if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(w))) return 0;
+	}
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (uint32_t x: w) h = (h ^ x) * 0x100000001b3ull;
+	return h;
+}
+void NoteOriginal(uint64_t copy, uint64_t code, const std::vector<uint32_t>& original) {
+	std::lock_guard lock(g_original_mutex);
+	if (!g_original_hash.contains(copy)) g_original_hash.emplace(copy, OriginalHash(code, original));
+}
+uint32_t PopsSleepCycles() {
+	static const uint32_t cycles = [] {
+		const char* value = std::getenv("KYTY_NATIVE_GPU_POPS_SLEEP");
+		if (value == nullptr || *value < '0' || *value > '9') return 0u;
+		char* end = nullptr;
+		const auto n = std::strtoul(value, &end, 10);
+		return *end == '\0' && n <= 0xffff ? static_cast<uint32_t>(n) : 0u;
+	}();
+	return cycles;
+}
 } // namespace
 #endif
+bool NativePatchedShaderHash(uint64_t address, uint64_t* hash) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (address < 0x000000FC00000000ULL || address >= 0x0000010000000000ULL) return false; // (none outside: cheap per dispatch)
+	std::lock_guard lock(g_original_mutex);
+	if (auto it = g_original_hash.find(address); it != g_original_hash.end()) {
+		*hash = it->second;
+		return true;
+	}
+#else
+	(void)address;
+	(void)hash;
+#endif
+	return false;
+}
 bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
 	if (patched_size) *patched_size = 0;
 #if KYTY_GEM_BACKING_SUPPORTED
 	static const bool log_success = [] { const char* v = std::getenv("KYTY_LOG_NATIVE_SHADER_PATCH"); return v && v[0] == '1'; }();
 	const char* primary = std::getenv("KYTY_NATIVE_GPU_PRIMARY");
 	const char* control = std::getenv("KYTY_NATIVE_GPU_INTEGER_PATCH");
-	// KYTY_NATIVE_GPU_ATOMIC_ALIGN=0: leave buffer atomics with an unaligned offset as the title wrote them (they halt
-	// their wave on the BC-250); default on, with or without KYTY_NATIVE_GPU_INTEGER_PATCH.
-	static const bool align_on = [] { const char* v = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN"); return v == nullptr || v[0] != '0'; }();
+	// Explicit 1 forces the shader patch. Auto falls back unless every submission path has kernel support.
 	const bool integer_on = control && control[0] == '1';
-	if (!primary || primary[0] != '1' || (!integer_on && !align_on)) return true;
+	if (!primary || primary[0] != '1' || !shader || !shader->code) return true;
 	auto* gem = Libs::LibKernel::Memory::GetGemBacking();
+	const char* align = std::getenv("KYTY_NATIVE_GPU_ATOMIC_ALIGN");
+	const bool align_on = (align != nullptr && std::strcmp(align, "1") == 0) ||
+	                      (KernelDwordAlignmentWanted() && gem != nullptr && !gem->KernelDwordAlignmentActive());
+	const uint32_t pops_sleep = static_cast<Prospero::ShaderBinaryType>(shader->type) == Prospero::ShaderBinaryType::kPs
+	                                ? PopsSleepCycles() : 0;
+	if (!integer_on && !align_on && pops_sleep == 0) return true;
 	if (!gem || !shader || !shader->code || !shader->shader_size || (shader->shader_size & 3))
 		return true;
-	{
-		static std::once_flag arena_once;
-		std::call_once(arena_once, [gem] { ArenaInit(gem); });
-	}
 	// AGC shader_size includes the embedded constants and program trailer.
 	// Do not read beyond that declared blob when retaining a relocated copy.
 	const uint64_t original_bytes = shader->shader_size;
@@ -126,13 +188,7 @@ bool PrepareNativeShader(Shader* shader, uint32_t* patched_size) {
     // implemented by gfx1013's public ISA. Ordinary sampling preserves the
     // operands and instruction length but is not a proven equivalent.
     const char* sample_control = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_EXPERIMENT");
-    // sample-adjust-ps-v1: only pixel shaders by default (the compute ones, rewritten, hung the GPU in the 2026-12-08 runs).
-    // KYTY_NATIVE_GPU_SAMPLE_ADJUST_STAGES=all brings back every stage.
-    const char* sample_stages = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_STAGES");
-    const bool  stage_ok = (sample_stages != nullptr && std::strcmp(sample_stages, "all") == 0) ||
-                           static_cast<Prospero::ShaderBinaryType>(shader->type) == Prospero::ShaderBinaryType::kPs;
-    bool sample_on = sample_control && sample_control[0]=='1' && stage_ok;
-if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_SELECT")){ unsigned n=0,a=0,b=0; int got=std::sscanf(sel,"%u:%u-%u",&n,&a,&b); if(got==2) b=a; if(got>=2 && n>0){ uint64_t h=1469598103934665603ull; for(uint32_t w2:original){ h^=w2; h*=1099511628211ull; } if((h%n)<a || (h%n)>b) sample_on=false; else std::fprintf(stderr,"NATIVE_SAMPLE_SELECT hash=%016llx bucket=%llu%c",(unsigned long long)h,(unsigned long long)(h%n),10); } } }
+    const bool sample_on = sample_control && sample_control[0]=='1';
     std::vector<uint32_t> sample_sites;
     if(sample_on) {
         for(uint32_t dw=0;dw<original.size();++dw) {
@@ -140,10 +196,24 @@ if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_S
             const uint32_t w=original[dw];
             if((w>>26)!=0x3cu) continue;
             const uint32_t op=((w>>18)&0x7fu)|((w&1u)<<7u);
-            if(op==0xa0u || op==0xa5u) sample_sites.push_back(dw);
+            if(IsSampleAdjustOpcode(op)) sample_sites.push_back(dw);
         }
     }
-    if (!needs_patch && sample_sites.empty() && align_sites == 0) return true;
+	// A POPS_PACKER write precedes s_sleep 0 and a read of the exiting wave ID. Limit matches to
+	// decoded pixel shader instructions and keep the original code and HLX identity intact.
+	std::vector<uint32_t> pops_sites;
+	for (uint32_t dw = 8; pops_sleep != 0 && dw + 1 < original.size(); ++dw) {
+		const uint32_t next = original[dw + 1];
+		if (!scan.IsStart(dw) || !scan.IsStart(dw + 1) || original[dw] != 0xbf8e0000u ||
+		    (next >> 30u) != 2u || ((next & 0xffu) != 0xefu && ((next >> 8u) & 0xffu) != 0xefu)) continue;
+		for (uint32_t prev = dw - 8; prev < dw; ++prev) {
+			if (scan.IsStart(prev) && (original[prev] & 0xff80ffffu) == 0xb9801019u) {
+				pops_sites.push_back(dw);
+				break;
+			}
+		}
+	}
+	if (!needs_patch && sample_sites.empty() && align_sites == 0 && pops_sites.empty()) return true;
 
 	auto refuse = [&](const char* why) {
 		std::fprintf(stderr, "native shader: instruction patch refused for %p: %s\n",
@@ -233,6 +303,17 @@ if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_S
             patched.code=original;
         }
         if(!patched.unsupported_sites && !patched.decode_error) {
+			for (const uint32_t dw: pops_sites) {
+				if (patched.code[dw] != original[dw]) continue;
+				patched.code[dw] |= pops_sleep;
+				++patched.patched_sites;
+			}
+			if (!pops_sites.empty()) {
+				static std::atomic<uint32_t> logged {0};
+				if (logged.fetch_add(1) < 16)
+					std::fprintf(stderr, "native shader: POPS sleep %u for %zu wait loops at %p\n",
+					             pops_sleep, pops_sites.size(), const_cast<const void*>(shader->code));
+			}
             for(uint32_t dw:sample_sites) {
                 // Integer/float lowerings keep original offsets. Verify the
                 // actual opcode at each site before changing its high bit.
@@ -257,6 +338,7 @@ if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_S
         for(auto it=first;it!=last;++it) {
             const auto& entry=it->second;
             if(entry.size==payload && std::memcmp(reinterpret_cast<const void*>(entry.address),patched.code.data(),payload)==0) {
+                NoteOriginal(entry.address, reinterpret_cast<uint64_t>(shader->code), original);
                 shader->code=reinterpret_cast<const void*>(entry.address);
                 if(patched_size) *patched_size=entry.size;
                 resource->value=PlanNativeVgprs(resource->value,wave,entry.scratch)->resource1;
@@ -274,6 +356,12 @@ if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_S
 		const uint64_t step = (bytes + 65535) & ~uint64_t(65535);
 		uint64_t address = 0;
 		bool     in_arena = false;
+		// Lazily initialize the always-valid shader arena only when a title actually patches a shader,
+		// so titles with zero patched shaders (e.g. ASTRO BOT) do not pin 32 MiB of GTT/RAM up front.
+		{
+			static std::once_flag arena_once;
+			std::call_once(arena_once, [gem] { ArenaInit(gem); });
+		}
 		if (ShaderArena& arena = Arena(); arena.base != 0 && bytes <= arena.size - arena.used) {
 			address    = arena.base + arena.used;
 			arena.used += bytes;
@@ -325,6 +413,7 @@ if(sample_on){ if(const char* sel = std::getenv("KYTY_NATIVE_GPU_SAMPLE_ADJUST_S
 		             patched.patched_sites, wave, plan->original_count,
 		             plan->original_count + patched.scratch_vgprs,
 		             const_cast<const void*>(shader->code), reinterpret_cast<void*>(address));
+    NoteOriginal(it->second.address, reinterpret_cast<uint64_t>(shader->code), original);
     shader->code=reinterpret_cast<const void*>(it->second.address);
     if(patched_size) *patched_size=it->second.size;
     resource->value=PlanNativeVgprs(resource->value,wave,it->second.scratch)->resource1;

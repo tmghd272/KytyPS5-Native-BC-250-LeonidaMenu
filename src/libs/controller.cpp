@@ -1,4 +1,6 @@
 #include "libs/controller.h"
+#include "diagnostics/criticalPath.h"
+#include "loader/trainerPhone.h"
 
 #include <SDL3/SDL.h>
 #include <chrono>
@@ -13,9 +15,11 @@
 #include "common/threads.h"
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
+#include "libs/steamGripHaptics.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
+#include "libs/padPorts.h"
 
 #include <algorithm>
 #include <array>
@@ -133,7 +137,11 @@ public:
 	int ClosePort(int handle);
 	int CheckPortHandle(int handle);
 
-	void SetDevices(int active_id);
+	// carry_output: a switch between two devices keeps the game's light bar, trigger effect and vibration for the
+	// player and sends them to the new device (KYTY_PAD_FOLLOW and the menu's Controllers page only).
+	void SetDevices(int active_id, bool carry_output = false);
+	// Whether the game has this port open (scePadOpen without scePadClose).
+	bool PortOpen();
 	void Button(int id, uint32_t button, bool down);
 	void Axis(int id, Axis axis, int value);
 	void RightStick(int id, int x, int y);
@@ -195,6 +203,7 @@ private:
 	std::array<uint8_t, 2> m_vibration {};
 	uint64_t               m_vibration_until   = 0;
 	bool                   m_vibration_nonzero = false;
+	bool                   m_motors_on         = false; // the last SDL rumble sent to the pad was not zero
 	std::array<uint8_t, 3> m_last_lightbar {};
 	bool                   m_lightbar_valid    = false;
 	PadTriggerEffectParam  m_trigger_effect {};
@@ -209,7 +218,9 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 
 // KYTY_PAD_RECORD=<file>: every input event a player takes (buttons, axes, the right stick, the touch pad; not motion)
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
-// T <finger> <down> <x> <y>". KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
+// T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request,
+// "E <trigger> <mode> <data, hex>" for a trigger effect and "S <left> <right>" when a trigger effect state changes
+// (replay skips these). KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
 // While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
 // reports its jitter hundreds of times a second) would overwrite the replayed axes and buttons.
@@ -244,7 +255,69 @@ static std::vector<std::pair<int, int>> g_pad_players;
 
 static uint32_t g_keyboard_player = 0;
 
-static void RefreshPlayers();
+// Pads that have sent a button press (see ClaimPlayerOneIfSilent). Caller holds g_router_mutex.
+static std::set<int> g_pads_heard;
+
+// KYTY_PAD_FOLLOW: player 1 follows the controller in use, as Steam does. Unset, 0 or off: pads keep the player
+// they got when they connected (before this switch, the only behaviour).
+//   connect: when player 1's pad disconnects, the spare pad pressed last (else the one connected last) takes player 1.
+//   input:   as connect; also a button press on a spare pad takes player 1 once player 1's pad has had no button
+//            press for KYTY_PAD_FOLLOW_IDLE_MS (default 2000).
+// A spare pad is one waiting for a player or on a player whose pad port the game has not opened, so in local co-op
+// no one's pad is taken. A pad put on a player from the menu's Controllers page stays there until it disconnects.
+// Only button presses count as use (a resting stick jitters). State: one entry per connected pad, removed when
+// it disconnects. Caller holds g_router_mutex for everything below.
+enum class PadFollow { Off, Connect, Input };
+
+static PadFollow PadFollowMode() {
+	static const PadFollow mode = [] {
+		const char*       v = std::getenv("KYTY_PAD_FOLLOW");
+		const std::string s = v != nullptr ? v : "";
+		const PadFollow   m = s == "connect" ? PadFollow::Connect : s == "input" ? PadFollow::Input : PadFollow::Off;
+		if (m == PadFollow::Off && !s.empty() && s != "0" && s != "off") {
+			std::fprintf(stderr, "pad: KYTY_PAD_FOLLOW=%s not known (connect, input): off\n", s.c_str());
+		} else if (m != PadFollow::Off) {
+			std::fprintf(stderr, "pad: KYTY_PAD_FOLLOW=%s: player 1 follows the controller in use\n", s.c_str());
+		}
+		return m;
+	}();
+	return mode;
+}
+
+static uint64_t PadFollowIdleMs() {
+	static const uint64_t ms = [] {
+		const char* v = std::getenv("KYTY_PAD_FOLLOW_IDLE_MS");
+		return v != nullptr && v[0] != '\0' ? std::strtoull(v, nullptr, 0) : 2000ULL;
+	}();
+	return ms;
+}
+
+static std::vector<std::pair<int, uint64_t>> g_pads_pressed; // pad -> SDL ticks of its last button press
+static std::vector<int>                      g_pads_pinned;  // pads put on a player from the menu
+
+static uint64_t PadPressedMs(int id) {
+	for (const auto& [pad, ms]: g_pads_pressed) {
+		if (pad == id) {
+			return ms;
+		}
+	}
+	return 0;
+}
+
+static bool PadIsPinned(int id) {
+	return std::find(g_pads_pinned.begin(), g_pads_pinned.end(), id) != g_pads_pinned.end();
+}
+
+// Every structure keyed by a pad drops it when it disconnects: SDL gives a reconnected pad a new id.
+static void PadForget(int id) {
+	g_pads_heard.erase(id);
+	std::erase_if(g_pads_pressed, [id](const auto& p) { return p.first == id; });
+	std::erase(g_pads_pinned, id);
+}
+
+static std::atomic<uint64_t> g_router_revision {0};
+
+static void RefreshPlayers(bool carry_output = false);
 static void StopHostPad(SDL_Gamepad* pad);
 
 // A mono LED cannot show the colour, and on Switch pads each write waits for the pad's reply.
@@ -586,6 +659,9 @@ void EmergencyShutdown() {
 		}
 	}
 	g_pad_players.clear();
+	SetActivePadPorts(PadPorts::None);
+	g_pads_pressed.clear();
+	g_pads_pinned.clear();
 	for (const auto& player: g_players) {
 		if (player != nullptr) {
 			player->SetDevices(-1);
@@ -593,11 +669,18 @@ void EmergencyShutdown() {
 	}
 }
 
-void GameController::SetDevices(int active_id) {
+void GameController::SetDevices(int active_id, bool carry_output) {
 	Common::LockGuard lock(m_mutex);
 	if (m_active_id == active_id) {
 		return;
 	}
+	const bool carry           = carry_output && m_active_id != -1 && active_id != -1;
+	const auto vibration       = m_vibration;
+	const auto vibration_until = m_vibration_until;
+	const bool vibration_on    = m_vibration_nonzero;
+	const auto lightbar        = m_last_lightbar;
+	const bool lightbar_valid  = m_lightbar_valid;
+	const auto trigger_effect  = m_trigger_effect;
 	if (active_id != HOST_INPUT_CONTROLLER_ID && active_id != -1) {
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
 		    pad != nullptr) {
@@ -631,9 +714,35 @@ void GameController::SetDevices(int active_id) {
 	m_vibration          = {};
 	m_vibration_until    = 0;
 	m_vibration_nonzero  = false;
+	m_motors_on          = false;
 	m_lightbar_valid     = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
+
+	// The game set these for its player, not for a pad, and may never set them again.
+	if (carry) {
+		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
+		    pad != nullptr && lightbar_valid) {
+			SetHostPadLED(pad, lightbar[0], lightbar[1], lightbar[2]);
+			m_last_lightbar  = lightbar;
+			m_lightbar_valid = true;
+		}
+		m_trigger_effect = trigger_effect;
+		if (m_trigger_effect.trigger_mask != 0) {
+			(void)SendTriggerEffect(m_trigger_effect);
+		}
+		m_vibration         = vibration;
+		m_vibration_until   = vibration_until;
+		m_vibration_nonzero = vibration_on;
+		if (m_vibration_nonzero) {
+			ApplyVibration();
+		}
+	}
+}
+
+bool GameController::PortOpen() {
+	Common::LockGuard lock(m_mutex);
+	return m_port_state == PortState::Open;
 }
 
 // Input that changes no button or touch contact updates the newest unread sample, so a burst of
@@ -984,6 +1093,9 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 		m_vibration_until = 0;
 		return;
 	}
+	if (m_vibration[0] != large_motor || m_vibration[1] != small_motor) {
+		PadRecord(m_player, "V %d %d", static_cast<int>(large_motor), static_cast<int>(small_motor));
+	}
 	m_vibration         = {large_motor, small_motor};
 	m_vibration_until   = (large_motor != 0 || small_motor != 0) ? (SDL_GetTicks() + RUMBLE_DURATION_MS) : 0;
 	m_vibration_nonzero = (large_motor != 0 || small_motor != 0);
@@ -997,6 +1109,18 @@ void GameController::ApplyVibration() {
 	const auto scale       = duration != 0 ? GetSettingScale(Setting::VibrationIntensity) : 0.0f;
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
+	// A Steam Controller (2026) whose grips play this player's haptics: its rumble would fight them meanwhile, so
+	// rumble changes are held. A rumble already running is stopped, though (once): SDL repeats a Steam Controller's
+	// last rumble every 40 ms until its duration (65 s here) ends, so a dropped stop kept the motors going (#23).
+	if (m_active_id != HOST_INPUT_CONTROLLER_ID && SteamGrip::Busy(m_active_id)) {
+		if (m_motors_on) {
+			if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id)); pad != nullptr) {
+				(void)SDL_RumbleGamepad(pad, 0, 0, 0);
+			}
+			m_motors_on = false;
+		}
+		return;
+	}
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
 	if (m_player == 0 &&
 	    DualSenseHaptics::SetVibration(m_active_id, large_motor, small_motor, duration)) {
@@ -1016,6 +1140,8 @@ void GameController::ApplyVibration() {
 	const auto small = static_cast<uint16_t>(small_motor * 0x101U);
 	if (!SDL_RumbleGamepad(pad, large, small, duration)) {
 		LOGF("\t rumble failed: %s\n", SDL_GetError());
+	} else {
+		m_motors_on = large != 0 || small != 0;
 	}
 }
 
@@ -1052,6 +1178,11 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
 		if ((param.trigger_mask & (1u << i)) != 0) {
 			m_trigger_effect.trigger_mask |= static_cast<uint8_t>(1u << i);
 			m_trigger_effect.command[i] = param.command[i];
+			char data[2 * sizeof(param.command[i].data) + 1];
+			for (size_t b = 0; b < sizeof(param.command[i].data); b++) {
+				std::snprintf(data + 2 * b, 3, "%02x", static_cast<unsigned>(param.command[i].data[b]));
+			}
+			PadRecord(m_player, "E %d %u %s", i, param.command[i].mode, data);
 		}
 	}
 	UpdateTriggerEffectState();
@@ -1066,10 +1197,14 @@ void GameController::GetTriggerEffectState(PadTriggerEffectStateInformation* inf
 void GameController::UpdateTriggerEffectState() {
 	// Track every input event so a weapon remains fired even when the game polls after release
 	// starts.
+	const auto before = m_trigger_state;
 	for (int i = 0; i < 2; i++) {
 		m_trigger_state.state[i] = TriggerEffectState(
 		    m_trigger_effect.command[i], m_state.axes[static_cast<int>(Axis::TriggerLeft) + i],
 		    m_trigger_state.state[i]);
+	}
+	if (before.state[0] != m_trigger_state.state[0] || before.state[1] != m_trigger_state.state[1]) {
+		PadRecord(m_player, "S %d %d", m_trigger_state.state[0], m_trigger_state.state[1]);
 	}
 }
 
@@ -1157,9 +1292,35 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 	return ret_num;
 }
 
+// AudioOut2 opens its backend without a user id, so it follows player 1. Inspect capabilities
+// without claiming a grip sender or changing which pad owns a player.
+static PadPorts AudioPortsForPad(int id) {
+	if (id < 0 || id == HOST_INPUT_CONTROLLER_ID) {
+		return PadPorts::None;
+	}
+	const auto device = static_cast<SDL_JoystickID>(id);
+	auto       ports  = PadPorts::None;
+	SDL_LockJoysticks();
+	if (auto* pad = SDL_GetGamepadFromID(device)) {
+		const auto type = SDL_GetGamepadType(pad);
+		if (type == SDL_GAMEPAD_TYPE_PS5) {
+			ports = PadPorts::SpeakerAndVibration;
+		} else if (type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE) {
+			// XInput pads consume vibration PCM via their motors, not a pad speaker.
+			ports = PadPorts::Vibration;
+		} else if (SteamGrip::IsGripDevice(SDL_GetGamepadVendorForID(device), SDL_GetGamepadProductForID(device)) &&
+		           SteamGrip::Enabled()) {
+			ports = SteamGrip::SpeakerEnabled() ? PadPorts::SpeakerAndVibration : PadPorts::Vibration;
+		}
+	}
+	SDL_UnlockJoysticks();
+	return ports;
+}
+
 // Keep every opened pad, including those waiting for a free player slot.
 // Caller holds g_router_mutex.
-static void RefreshPlayers() {
+static void RefreshPlayers(bool carry_output) {
+	g_router_revision.fetch_add(1, std::memory_order_acq_rel);
 	std::array<bool, Config::MAX_PLAYERS> taken {};
 	const int keyboard = KeyboardPlayer();
 	if (g_keyboard_player != 0) {
@@ -1205,8 +1366,82 @@ static void RefreshPlayers() {
 		}
 	}
 	for (int player = 0; player < Config::MAX_PLAYERS; player++) {
-		g_players[player]->SetDevices(active[player]);
+		g_players[player]->SetDevices(active[player], carry_output);
 	}
+	SetActivePadPorts(AudioPortsForPad(active[0]));
+}
+
+// The keyboard has player 1 to itself (keyboard player setting 1): no pad can take it.
+static bool KeyboardOwnsPlayerOne() {
+	return g_keyboard_player == 1;
+}
+
+// A pad waiting for a player, or on a player whose pad port the game has not opened.
+static bool PlayerIsSpare(int player) {
+	return player < 0 || player >= Config::MAX_PLAYERS || !g_players[player]->PortOpen();
+}
+
+// KYTY_PAD_FOLLOW, after player 1's pad disconnected: the spare pad pressed last, else the one connected last, takes
+// player 1. True when one did.
+static bool PadFollowPromote(int gone) {
+	if (PadFollowMode() == PadFollow::Off || KeyboardOwnsPlayerOne()) {
+		return false;
+	}
+	std::pair<int, int>* best    = nullptr;
+	uint64_t             best_ms = 0;
+	for (auto& pad: g_pad_players) { // connection order: on equal times the one connected last wins
+		if (PadIsPinned(pad.first) || !PlayerIsSpare(pad.second)) {
+			continue;
+		}
+		const uint64_t ms = PadPressedMs(pad.first);
+		if (best == nullptr || ms >= best_ms) {
+			best    = &pad;
+			best_ms = ms;
+		}
+	}
+	if (best == nullptr) {
+		return false;
+	}
+	std::fprintf(stderr, "pad: controller %d takes player 1 from player %d (player 1's controller %d disconnected)\n",
+	             best->first, best->second + 1, gone);
+	best->second = 0;
+	return true;
+}
+
+// KYTY_PAD_FOLLOW=input: a button press on a spare pad takes player 1 when player 1's pad has been idle.
+static void PadFollowPress(int id) {
+	if (id == HOST_INPUT_CONTROLLER_ID || PadFollowMode() == PadFollow::Off) {
+		return;
+	}
+	auto self = std::find_if(g_pad_players.begin(), g_pad_players.end(), [id](const auto& p) { return p.first == id; });
+	if (self == g_pad_players.end()) {
+		return;
+	}
+	const uint64_t now = SDL_GetTicks();
+	if (auto it = std::find_if(g_pads_pressed.begin(), g_pads_pressed.end(), [id](const auto& p) { return p.first == id; });
+	    it != g_pads_pressed.end()) {
+		it->second = now;
+	} else {
+		g_pads_pressed.emplace_back(id, now); // removed in PadForget: at most one entry per connected pad
+	}
+	if (PadFollowMode() != PadFollow::Input || self->second == 0 || PadIsPinned(id) || KeyboardOwnsPlayerOne() ||
+	    !PlayerIsSpare(self->second)) {
+		return;
+	}
+	auto first = std::find_if(g_pad_players.begin(), g_pad_players.end(), [](const auto& p) { return p.second == 0; });
+	if (first != g_pad_players.end()) {
+		const uint64_t last = PadPressedMs(first->first);
+		if (PadIsPinned(first->first) || (last != 0 && now - last < PadFollowIdleMs())) {
+			return;
+		}
+		std::fprintf(stderr, "pad: controller %d takes player 1 from controller %d (idle %llu ms)\n", id, first->first,
+		             static_cast<unsigned long long>(last != 0 ? now - last : now));
+		std::swap(self->second, first->second);
+	} else {
+		std::fprintf(stderr, "pad: controller %d takes player 1 (no controller had it)\n", id);
+		self->second = 0;
+	}
+	RefreshPlayers(true);
 }
 
 void Connect(int id) {
@@ -1221,8 +1456,12 @@ void Connect(int id) {
 
 void Disconnect(int id) {
 	Common::LockGuard lock(g_router_mutex);
+	const bool had_player_one = std::any_of(g_pad_players.begin(), g_pad_players.end(),
+	                                        [id](const auto& pad) { return pad.first == id && pad.second == 0; });
 	std::erase_if(g_pad_players, [id](const auto& pad) { return pad.first == id; });
-	RefreshPlayers();
+	PadForget(id);
+	SteamGrip::Forget(id);
+	RefreshPlayers(had_player_one && PadFollowPromote(id));
 }
 
 void CycleKeyboardPlayer() {
@@ -1239,16 +1478,16 @@ void CycleKeyboardPlayer() {
 // Pads that have sent a button press. A pad that never does (Steam Input's virtual pad while Kyty is
 // not a Steam game, a second pad left on the table) must not keep player 1: the first pad whose button
 // goes down while player 1's pad has stayed silent takes player 1 over. Caller holds g_router_mutex.
-static std::set<int> g_pads_heard;
-
+// (g_pads_heard is declared with the router state; a pad leaves it when it disconnects.)
 static void ClaimPlayerOneIfSilent(int id) {
 	if (id == HOST_INPUT_CONTROLLER_ID || !g_pads_heard.insert(id).second) {
 		return;
 	}
 	auto self  = std::find_if(g_pad_players.begin(), g_pad_players.end(), [id](const auto& p) { return p.first == id; });
 	auto first = std::find_if(g_pad_players.begin(), g_pad_players.end(), [](const auto& p) { return p.second == 0; });
+	// A pad put on player 1 from the menu stays (its presses there went to the menu, not here).
 	if (self == g_pad_players.end() || self->second == 0 || first == g_pad_players.end() ||
-	    g_pads_heard.count(first->first) != 0) {
+	    g_pads_heard.count(first->first) != 0 || PadIsPinned(first->first)) {
 		return;
 	}
 	std::swap(self->second, first->second);
@@ -1260,6 +1499,7 @@ void SetButton(int id, uint32_t button, bool down) {
 	Common::LockGuard lock(g_router_mutex);
 	if (down) {
 		ClaimPlayerOneIfSilent(id);
+		PadFollowPress(id);
 	}
 	if (auto* player = PlayerForDevice(id)) {
 		player->Button(id, button, down);
@@ -1285,6 +1525,40 @@ void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
 	if (auto* player = PlayerForDevice(id)) {
 		player->TouchPad(id, finger, down, x, y, click);
 	}
+}
+
+// KYTY_PAD_TRACKPADS, for a pad with two trackpads (Steam Controller (2026), Steam Deck). split (default): the left
+// trackpad is the left half of the DualSense touch pad (finger 0), the right one the right half (finger 1), and a click
+// of either clicks the touch pad, so a title that tells left from right clicks gets both. single: the left trackpad is
+// the whole touch pad and the right one does nothing (before this switch).
+bool SplitTrackpads(int touchpads) {
+	static const bool split = [] {
+		const char*       v = std::getenv("KYTY_PAD_TRACKPADS");
+		const std::string s = v != nullptr ? v : "";
+		if (s == "single") {
+			std::fprintf(stderr, "pad: KYTY_PAD_TRACKPADS=single: the left trackpad is the whole touch pad\n");
+			return false;
+		}
+		if (!s.empty() && s != "split") {
+			std::fprintf(stderr, "pad: KYTY_PAD_TRACKPADS=%s not known (split, single): split\n", s.c_str());
+		}
+		return true;
+	}();
+	return split && touchpads >= 2;
+}
+
+void SetGamepadTouchPad(int id, int touchpads, int touchpad, int finger, bool down, float x, float y) {
+	if (!SplitTrackpads(touchpads)) {
+		if (touchpad == 0) {
+			SetTouchPad(id, finger, down, x, y);
+		}
+		return;
+	}
+	// One finger per trackpad.
+	if (touchpad > 1 || finger != 0) {
+		return;
+	}
+	SetTouchPad(id, touchpad, down, (static_cast<float>(touchpad) + std::clamp(x, 0.0f, 1.0f)) * 0.5f, y);
 }
 
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us) {
@@ -1313,11 +1587,83 @@ int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
 }
 
+int GetActiveControllerIdForUser(int user_id) {
+	const int player = Config::GetPlayerFromUserId(user_id);
+	if (player <= 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
+		return GetActiveControllerId();
+	}
+	return g_players[player]->GetActiveControllerId();
+}
+
 bool IsPlayerConnected(int player) {
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return false;
 	}
 	return g_players[player]->GetActiveControllerId() != -1;
+}
+
+int PadList(PadEntry* out, int max) {
+	Common::LockGuard lock(g_router_mutex);
+	if (out == nullptr) {
+		return static_cast<int>(g_pad_players.size()); // the count alone: no SDL call
+	}
+	int n = 0;
+	for (const auto& [id, player]: g_pad_players) {
+		if (n >= max) {
+			break;
+		}
+		PadEntry& e = out[n++];
+		e           = {};
+		e.id        = id;
+		e.player    = player;
+		e.pinned    = PadIsPinned(id);
+		e.battery   = -1;
+		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id)); pad != nullptr) {
+			const char* name = SDL_GetGamepadName(pad);
+			std::snprintf(e.name, sizeof(e.name), "%s", name != nullptr ? name : "Controller");
+			e.wireless  = SDL_GetGamepadConnectionState(pad) == SDL_JOYSTICK_CONNECTION_WIRELESS;
+			int percent = -1;
+			(void)SDL_GetGamepadPowerInfo(pad, &percent);
+			e.battery = percent;
+		} else {
+			std::snprintf(e.name, sizeof(e.name), "Controller %d", id);
+		}
+	}
+	return n;
+}
+
+bool PadAssign(int id, int player) {
+	Common::LockGuard lock(g_router_mutex);
+	if (player < 0 || player >= Config::MAX_PLAYERS || (g_keyboard_player != 0 && player == KeyboardPlayer())) {
+		return false;
+	}
+	auto self = std::find_if(g_pad_players.begin(), g_pad_players.end(), [id](const auto& p) { return p.first == id; });
+	if (self == g_pad_players.end()) {
+		return false;
+	}
+	if (self->second != player) {
+		for (auto& other: g_pad_players) {
+			if (other.first != id && other.second == player) {
+				other.second = self->second; // a swap; -1 (waiting) when this pad had no player
+			}
+		}
+		self->second = player;
+	}
+	if (!PadIsPinned(id)) {
+		g_pads_pinned.push_back(id); // removed in PadForget: at most one entry per connected pad
+	}
+	std::fprintf(stderr, "pad: controller %d put on player %d from the menu\n", id, player + 1);
+	RefreshPlayers(true);
+	return true;
+}
+
+int KeyboardPlayerSetting() {
+	Common::LockGuard lock(g_router_mutex);
+	return static_cast<int>(g_keyboard_player);
+}
+
+uint64_t PadRouterRevision() {
+	return g_router_revision.load(std::memory_order_acquire);
 }
 
 bool GameController::PadOpenArgsAreValid(int user_id, int type, int index) const {
@@ -1616,6 +1962,28 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
+// A single opt-in Story action can supply a bounded phone code on pad 1.
+static void ReadTrainerCode(int handle, PadData* samples, int count, bool connected) {
+    namespace Phone = Loader::TrainerPhone;
+    if (handle != PAD_HANDLE || !Phone::sequence.active.load(std::memory_order_acquire)) return;
+    static_assert((PAD_BUTTON_L1 | PAD_BUTTON_R1) == 0xc00 && PAD_BUTTON_RIGHT == 0x20 &&
+                  PAD_BUTTON_UP == 0x10 && PAD_BUTTON_LEFT == 0x80);
+    uint32_t physical = 0;
+    for (int i = 0; i < count; ++i) physical |= samples[i].buttons;
+    const auto mask = Phone::sequence.buttons(Phone::Millis(), connected, physical);
+    for (int i = 0; i < count; ++i) samples[i].buttons |= mask;
+    samples[count-1].timestamp = LibKernel::KernelGetProcessTime();
+}
+
+// A successful guest poll, not a physical input event or proof that a frame consumed it.
+// Registration already opened the recorder. Never initialize it or wait on the pad path.
+static void TracePadSample(int handle, int count) {
+	namespace cp = Kyty::CriticalPath;
+	if (const auto guest = cp::GuestId(); guest != 0) {
+		cp::Get()->Put(cp::Event::PadSample, cp::Now(), guest, handle, count);
+	}
+}
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1631,8 +1999,10 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	ControllerState state;
 
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (connected) TracePadSample(handle, 1);
 
 	pad_fill_data(data, state, connected, connected_count);
+    ReadTrainerCode(handle, data, 1, connected);
 
 	return OK;
 }
@@ -1664,9 +2034,11 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 		ret_num = 1;
 	}
 
+	if (connected) TracePadSample(handle, ret_num);
 	for (int i = 0; i < ret_num; i++) {
 		pad_fill_data(&data[i], states[i], connected, connected_count);
 	}
+    ReadTrainerCode(handle, data, ret_num, connected);
 
 	return ret_num;
 }

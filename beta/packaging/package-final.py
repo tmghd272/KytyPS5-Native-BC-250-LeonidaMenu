@@ -9,6 +9,15 @@ v=(a/'VERSION').read_text().strip()
 name = {
     '0.1.0': 'KytyPS5-Native-BC-250-0.1.0-x86_64',
     '0.1.1': 'KytyPS5-Native-BC-250-0.1.1-x86_64',
+    '0.1.2': 'KytyPS5-Native-BC-250-0.1.2-x86_64',
+    '0.1.3': 'KytyPS5-Native-BC-250-0.1.3-x86_64',
+    '0.1.5': 'KytyPS5-Native-BC-250-0.1.5-x86_64',
+    '0.1.6': 'KytyPS5-Native-BC-250-0.1.6-x86_64',
+    '0.1.7': 'KytyPS5-Native-BC-250-0.1.7-x86_64',
+    '0.1.8': 'KytyPS5-Native-BC-250-0.1.8-x86_64',
+    '0.1.9': 'KytyPS5-Native-BC-250-0.1.9-x86_64',
+    '0.1.4': 'KytyPS5-Native-BC-250-0.1.4-x86_64',
+    '0.1.2-test': 'KytyPS5-Native-BC-250-0.1.2-test-x86_64',
     '2026.12.03-beta16': 'KytyPS5-BC250-Beta16-x86_64',
 }.get(v, f'KytyPS5-BC250-{v}-x86_64')
 if kind=='manifest':

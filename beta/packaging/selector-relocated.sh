@@ -11,6 +11,10 @@ mode="${KYTY_NATIVE_GPU_PM4_MODE:-upstream}"
 runtime_backend="${KYTYPS5_RUNTIME_BACKEND:-dmoraza}"
 runtime_preset="${KYTYPS5_RUNTIME_PRESET:-dmoraza}"
 runtime_overrides="${KYTYPS5_RUNTIME_OVERRIDES:-}"
+trainer_opt_in="${KYTYPS5_BASIC_MENU:-0}"
+trainer_request="${KYTYPS5_KEROSENE_PROBE:-$trainer_opt_in}"
+unset KYTY_EXPERIMENTAL_BASIC_MENU_PRX KYTY_EXPERIMENTAL_BASIC_MENU_START KYTY_KEROSENE_PROBE_PATH
+
 
 dry_run="${KYTY_EMULATOR_SELECTOR_DRY_RUN:-0}"
 # Presentation-only choice from the SharpEmu frontend. Never applied to the
@@ -19,16 +23,64 @@ fg_mode="${KYTY_SHARP_FG_MODE:-off}"
 scream_requested="${KYTY_DEMONS_SCREAM_ASSERT_RECOVERY:-0}"
 scream_title="${KYTY_BC250_TITLE_ID:-}"
 user_spin_pacer="${KYTY_NATIVE_GPU_SPIN_PACER:-}"
+user_pops_sleep="${KYTY_NATIVE_GPU_POPS_SLEEP:-}"
+user_hlx_despeckle="${KYTY_HLX_DESPECKLE:-}"
+# GTA VI: [2, 336] is empirically verified as the per-frame R8 reactive/particle mask; keep enabled unless explicitly 0.
+user_gta_taa_mask="${KYTY_GTA_TAA_MASK:-}"
+user_amm_apr_order="${KYTY_AMM_APR_ORDER:-}"
+# Retain explicit candidate settings across the legacy environment strip.
+declare -A candidate_overrides=()
+for name in KYTY_PSSR_TRACKER_GO KYTY_PSSR_FG_TRACKER_GO KYTY_PSSR_MERGE_EOP KYTY_NATIVE_GPU_STREAM_REHEAD KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH \
+            KYTY_HLX_GLINT_RANK KYTY_HLX_DESPECKLE KYTY_FLIP_AHEAD KYTY_FLIP_RATE KYTY_LOG_STREAMING_TIMING \
+            KYTY_APR_ONE_POLLER KYTY_NATIVE_GPU_HANDLES_CACHE KYTY_NATIVE_GPU_PICK_CURSOR KYTY_NATIVE_GPU_TRANSLATE_FAST KYTY_NATIVE_GPU_LABEL_AHEAD KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD \
+            KYTY_SYNC_FASTPATH KYTY_AMM_FAST_RESERVE KYTY_APR_DIRECT KYTY_NATIVE_GPU_ACB_CUS_PER_SH KYTY_NATIVE_GPU_TRANSLATE_SPLIT KYTY_EVENT_FLAG_WAKE_UNLOCKED KYTY_AMPR_CROSS_WAKE KYTY_GUEST_CPU_THREADS KYTY_NATIVE_GPU_STREAM_SLICE_DW \
+            KYTY_NATIVE_GPU_STREAM_SLICE_WORK KYTY_NATIVE_GPU_STREAM_SLICE_MS10 KYTY_NATIVE_GPU_STREAM_YIELD \
+            KYTY_NATIVE_GPU_CTX_PRIORITY KYTY_NATIVE_GPU_GS_CUS_PER_SH KYTY_NATIVE_GPU_COND_WAITS_NATIVE KYTY_GUEST_MUTEX_FAST KYTY_DIRECT_MEMORY_SHRINK_MB \
+            KYTY_VRR_ANCHOR KYTY_PRESENT_DIRECT_DETILE KYTY_FG_VRR_EARLY_REAL KYTY_FLIP_SUBMIT_DEPTH \
+            KYTY_GTA_LIVE_INPLACE KYTY_GTA_IMAGE_PROBE KYTY_GTA_TEMPORAL KYTY_HLX_COLOR_TRANSFER KYTY_NATIVE_PSSR \
+            KYTY_PAD_TRACKPADS KYTY_PAD_FOLLOW KYTY_PAD_FOLLOW_IDLE_MS KYTY_PAD_HAPTIC_RUMBLE \
+            KYTY_STEAM_GRIP_HAPTICS KYTY_STEAM_GRIP_GAIN KYTY_AVPLAYER_CONVERT KYTY_AVPLAYER_TRIM \
+            KYTY_AVPLAYER_THREADS KYTY_AVPLAYER_THREAD_PRIO KYTY_AVPLAYER_DROP KYTY_AVPLAYER_STATS; do
+    if [[ -v "$name" ]]; then candidate_overrides["$name"]="${!name}"; fi
+done
+unset KYTY_PSSR_TRACKER_GO KYTY_PSSR_FG_TRACKER_GO KYTY_PSSR_MERGE_EOP KYTY_NATIVE_GPU_STREAM_REHEAD KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH
+unset KYTY_FLIP_RATE
 # Capture before the legacy renderer override strip.
 menu_settings="${KYTYPS5_MENU_SETTINGS:-}"
 graphics_settings="${KYTYPS5_GRAPHICS_SETTINGS:-}"
 graphics_smoke="${KYTY_GRAPHICS_SMOKE_TEST:-}"
+telemetry_log="${KYTY_TELEMETRY_LOG:-}"
+frame_times="${KYTY_FRAME_TIMES:-}"
+hlx_timing="${KYTY_HLX_TIMING:-}"
+hlx_fused_guides="${KYTY_HLX_FUSED_GUIDES:-}"
+upscaler_fit="${KYTY_UPSCALER_FIT:-}"            # Etisare 81577cf3: size the upscaler to the job (opt-in)
+upscaler_log="${KYTY_NATIVE_UPSCALER_LOG:-}"     # the native upscaler's JSON events (diagnostics)
+native_gpu_ctl="${KYTY_NATIVE_GPU_CTL:-}"
+upscaler_stall="${KYTY_NATIVE_UPSCALER_STALL:-}"
+vblank_lead_ms="${KYTY_VBLANK_LEAD_MS:-}"
+user_vrr="${KYTY_VRR:-}"
+kfd_flush_on_map="${KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP:-}"
+atomic_align="${KYTY_NATIVE_GPU_ATOMIC_ALIGN:-}"
+thread_layout="${KYTY_THREAD_LAYOUT:-}"
+thread_rt="${KYTY_THREAD_RT:-}"
+amm_va_batch="${KYTY_AMM_VA_BATCH:-}"
+amm_winmap="${KYTY_AMM_WINMAP:-}"
+amm_winmap_batch="${KYTY_AMM_WINMAP_BATCH:-}"
+dmem_winmap="${KYTY_DMEM_WINMAP:-}"
+dmem_ranges="${KYTY_DMEM_WINMAP_RANGES:-}"
+# The rollback profile skips the general KYTY_* strip.
+unset KYTY_AMM_WINMAP KYTY_AMM_WINMAP_BATCH KYTY_DMEM_WINMAP KYTY_DMEM_WINMAP_RANGES
+amm_u1="${KYTY_AMM_U1:-}"
+amm_demote="${KYTY_AMM_DEMOTE:-}"
+amm_resident_pack="${KYTY_AMM_RESIDENT_PACK:-}"
+kept_remap="${KYTY_NATIVE_GPU_KEPT_REMAP:-}"
 zswap_policy_env="${KYTYPS5_ZSWAP_SHRINKER-}"
 unset KYTYPS5_ZSWAP_SHRINKER
 jitter32="${KYTY_GTA_JITTER32:-1}"
 fg_edge="${KYTY_FRAMEGEN_EDGE:-1}"
 fg_local="${KYTY_FRAMEGEN_LOCAL:-0.5,0.10,0.30}"
 fg_timing="${KYTY_FRAMEGEN_TIMING:-0}"
+fg_fuse_present="${KYTY_FG_FUSE_PRESENT:-}"
 fg_pg="${KYTY_FRAMEGEN_PG:-1}"
 fg_steady="${KYTY_FRAMEGEN_STEADY:-1}"
 apr_lookahead="${KYTY_APR_LOOKAHEAD:-2}"
@@ -44,14 +96,29 @@ case "$fg_mode" in off|fixed|adaptive) ;; *) fg_mode=off ;; esac
 unset KYTY_SHARP_FG_MODE
 # Native upscaler build (copy of the selector for the upscaling frontend build): captured before the KYTY_* strip.
 up_build="${KYTY_NATIVE_UPSCALER_BUILD:-0}"; up_kind="${KYTY_UPSCALER:-game}"; up_preset="${KYTY_UPSCALE_PRESET:-dynamic}"
-up_output="${KYTY_UPSCALE_OUTPUT:-}"; case "$up_output" in 1800|1440) ;; *) up_output= ;; esac
+up_output="${KYTY_UPSCALE_OUTPUT:-}"
+gta_fg_output_valid=1
+case "$up_output" in
+    1800|1440|1080) ;;
+    ""|native|2160) up_output= ;;
+    *) up_output=; gta_fg_output_valid=0 ;;
+esac
 up_fg="${KYTY_FRAMEGEN:-}"; case "$up_fg" in off|fsr3|fsr3_dynamic|auto) ;; *) up_fg= ;; esac
-case "$up_kind" in auto|game|hlx_fsr4|hlx_dlss_e) ;; *) up_kind=game ;; esac
+case "$up_kind" in auto|game|hlx_fsr4|hlx_fsr4_full|hlx_dlss_e) ;; *) up_kind=game ;; esac
+gta_fg_lines="${KYTY_FRAMEGEN_LIVE_LINES:-}"
+unset KYTY_FRAMEGEN_LIVE_LINES KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
+gta_live_requested="${KYTY_GTA_LIVE_RENDER:-1}"
+yotei_live_requested="${KYTY_YOTEI_LIVE_RENDER:-1}"
+unset KYTY_GTA_LIVE_RENDER KYTY_YOTEI_LIVE_RENDER KYTY_FRAMEGEN_LIVE KYTY_GTA_LIVE_UPSCALER
 unset KYTY_NATIVE_UPSCALER_BUILD KYTY_UPSCALER KYTY_UPSCALE_PRESET KYTY_UPSCALE_OUTPUT KYTY_FRAMEGEN KYTY_RENDER_PRESET_PATCH
 # The validated copy (development builds use other names, so they never change what the launcher runs).
 upscaler_binary="$bundle_root/emulator/kyty_emulator_native_upscaler"
 unset ENABLE_LSFGVK ENABLE_LSFGVK_EXPERIMENTAL LSFGVK_CONFIG LSFGVK_PROFILE LSFGVK_ENV
 unset VK_ADD_IMPLICIT_LAYER_PATH
+# HLX FSR 4's skip list guard (prepare-runtime.py --hlx-skip-guard): off unless 1; captured before the KYTY_* strip
+# (KYTYPS5_ survives it).
+hlx_skip_guard="${KYTYPS5_HLX_SKIP_GUARD:-${KYTY_HLX_SKIP_GUARD:-0}}"
+hlx_skip_retry="${KYTYPS5_HLX_SKIP_RETRY:-${KYTY_HLX_SKIP_RETRY:-0}}"
 # Presentation settings are opt-in for each launch, including inherited MAKO settings.
 while IFS= read -r name; do
     case "$name" in MAKO_*|ENABLE_MAKO*|DISABLE_MAKO*) unset "$name" ;; esac
@@ -123,13 +190,14 @@ fi
 case "$zswap_policy" in auto|enabled|disabled) ;; *) zswap_policy=auto ;; esac
 
 # Since 0.1.1 the Helix routes run on the consolidated backend (the Helix hand-off, KYL4, native ray tracing and the
-# same fixes as GTA VI) where that was played: ASTRO BOT and Ghost of Yotei. Marvel's Wolverine and Demon's Souls keep
-# 0.1.0's compatibility upscaler backend: on the consolidated core Wolverine's Helix is refused (motion vectors in
-# format 56) and it presents at 2 fps, and Demon's Souls' Helix has not been seen working there yet.
-# KYTYPS5_LEGACY_UPSCALER_BACKEND=1 (0.1.0 routing) or 0 (consolidated) forces one backend for every game.
+# same fixes as GTA VI). As of 0.1.2, every tested title runs on the consolidated core by default: ASTRO BOT, Ghost of
+# Yotei, Marvel's Wolverine (with the AMM/APR cross-queue deadlock resolved via KYTY_AMM_APR_ORDER=0), and Demon's
+# Souls (controlled A/B confirmed locked 30->60 FPS with Helix FSR 4 + FSR 3 FG on consolidated 0.1.2, whereas the
+# 0.1.0 compatibility backend paused FSR 3 FG under BC-250 memory pressure).
+# KYTYPS5_LEGACY_UPSCALER_BACKEND=1 (0.1.0 routing) or 0 (consolidated) remains available as an explicit fallback.
 case "$legacy_request" in
     0|1) legacy_upscaler="$legacy_request" ;;
-    *) case "$content_title" in PPSA03671|PPSA01341) legacy_upscaler=1 ;; *) legacy_upscaler=0 ;; esac ;;
+    *) legacy_upscaler=0 ;;
 esac
 if [[ "$legacy_upscaler" != 1 ]]; then upscaler_binary="$upstream"; fi
 
@@ -137,8 +205,15 @@ if [[ "$legacy_upscaler" != 1 ]]; then upscaler_binary="$upstream"; fi
 # computed; on this path every frame then waited a full extra flip interval (15 fps Fidelity, 30-40 Performance).
 # Without that dispatch the game runs at its GPU's pace with flips at the vblanks: Fidelity 30, Performance ~50.
 # KYTY_NATIVE_GPU_SPIN_PACER=keep (set by the user) leaves it in.
+# Wolverine also submits an AMM mapper record whose guest sync waits on an earlier APR read, causing a circular
+# AMM<->APR cross-queue deadlock (2 fps / 504 ms stall on the consolidated core) when QueueOrder is enabled.
+# KYTY_AMM_APR_ORDER=0 resolves the deadlock cleanly (an explicit user value is preserved).
 if [[ "$mode" == upstream && "$content_title" == PPSA03671 ]]; then
     export KYTY_NATIVE_GPU_SPIN_PACER="${user_spin_pacer:-skip}"
+    if [[ "$legacy_upscaler" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+        export KYTY_NATIVE_GPU_POPS_SLEEP="${user_pops_sleep:-64}"
+    fi
+    export KYTY_AMM_APR_ORDER="${user_amm_apr_order:-0}"
 fi
 
 # Lossless Scaling frame generation through the bundled MAKO Renderer 4.6.0 Vulkan layer (GPL-3.0). The only
@@ -252,6 +327,9 @@ if [[ "$up_build" == "1" && "$mode" == upstream && -f "$astro_root/astro-manual.
             if [[ -n "$astro_preset" && -f "$astro_root/astro-$astro_preset.json" && -f "$astro_root/astro-$astro_preset-render.json" ]]; then
                 up_profile="$astro_root/astro-$astro_preset.json"
                 export KYTY_RENDER_PRESET_PATCH="$astro_root/astro-$astro_preset-render.json"
+                # Fixed ASTRO BOT templates upscale to 4K (3840x2160); a smaller KYTY_UPSCALE_OUTPUT mismatches the
+                # render template and rejects every HLX frame.
+                up_output=
             else
                 if [[ "$up_preset" != dynamic ]]; then
                     printf '[Kyty launcher] ASTRO BOT has no %s render template; using the game'"'"'s own dynamic resolution.\n' "$up_preset" >&2
@@ -260,10 +338,12 @@ if [[ "$up_build" == "1" && "$mode" == upstream && -f "$astro_root/astro-manual.
             fi
         fi
         up_state=available up_fg_state=available up_adapter=taa_paths_v1
-        # The user's Astro choice is fixed 2x. Its elapsed-time fix keeps simulation independent of real FPS.
-        if [[ "$up_fg" != off && "$fg_mode" == off ]]; then up_fg=fsr3; fi
+        # ASTRO BOT runs near 60 FPS natively at 1440p->4K; keep framegen off on auto unless explicitly chosen.
+        if [[ "$up_fg" == auto && "$fg_mode" == off ]]; then up_fg=off; fi
+        # Leave KYTY_LOD_STATS_MODE unset so ASTRO BOT uses hardware LOD reports via kyty-lodhw when available;
+        # forcing banks after d2fca03cb runs CPU T# scanning on every draw/dispatch and cuts in-level FPS in half.
         export KYTY_ASTRO_DECOUPLE=1 KYTY_FRAMEGEN_WORKING_HEIGHT=720 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
-        export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_LOD_STATS_MODE=banks
+        export KYTY_FRAMEGEN_MV_CHECK=0
     fi
 fi
 if [[ "$astro_manual" == "0" && "$mode" == "upstream" && -f "$scanner" &&
@@ -306,6 +386,7 @@ fi
 title_profiles="$bundle_root/upscalers/title-profiles"
 gta_binary="$bundle_root/emulator/kyty_emulator_gta_vi"
 gta_profile=
+gta_live=0
 if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" && -f "$up_profile" ]]; then
     gta_profile="$(python3 -I "$bundle_root/prepare-runtime.py" --gta-profile "$up_profile")" || gta_profile=
     if [[ -n "$gta_profile" ]] && ! "$gta_binary" --help >/dev/null 2>&1; then
@@ -314,18 +395,26 @@ if [[ "$mode" == upstream && "$content_title" == PPSA38500 && -x "$gta_binary" &
     fi
     if [[ -n "$gta_profile" ]]; then
         up_profile="$gta_profile" up_state=available up_fg_state=available up_adapter=taa_static_v1
-        up_output=
+        if [[ "$up_kind" == game ]]; then up_output=; fi
         case "$up_preset" in
-            performance|balanced|quality) ;;
+            quality|balanced|performance|ultra_performance) ;;
+            dlaa|ultra_quality)
+                # GTA VI's fixed render-target pool holds up to 2560x1440 (base PS5); larger sizes stop the game.
+                echo "[Kyty launcher] PPSA38500: $up_preset is not supported for GTA VI (its render-target pool holds up to 2560x1440); using Quality for this launch. The saved setting is unchanged." >&2
+                up_preset=quality ;;
             *) up_preset=quality ;;
         esac
-        if [[ "$up_kind" != game ]]; then
-            export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset.json"
-            # Use the verified game-camera sampling patch by default with Helix.
-            # An explicitly enabled legacy jitter cheat already supplies these bytes.
+        if [[ "$gta_live_requested" == 1 && "$up_kind" != auto && "$fg_mode" == off && -z "$up_output" &&
+              "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+              "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
+            gta_live=1
+        fi
+        if [[ "$up_kind" != game || "$gta_live" == 1 ]]; then
+            gta_out_h="${up_output:-2160}"
+            gta_use_jitter=0
             case "${gta_profile##*/}" in
                 PPSA38500-01.002.001-f32c890c6adf.tested.json|PPSA38500-01.002.001-4a8b2d1dc72d.tested.json)
-                    if [[ "$jitter32" != 0 && -f "$title_profiles/PPSA38500-render-$up_preset-jitter32.json" ]]; then
+                    if [[ "$jitter32" != 0 ]]; then
                         patch_path= prev_arg=
                         for arg in "$@"; do
                             if [[ "$prev_arg" == --game-patch ]]; then patch_path="$arg"; break; fi
@@ -341,18 +430,60 @@ except (OSError,ValueError,TypeError,KeyError):
 sys.exit(0 if present else 1)
 PYJITTER
                         then
-                            export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset-jitter32.json"
+                            gta_use_jitter=1
                         fi
                     fi ;;
             esac
+            gta_gen="$title_profiles/gta-render-preset.py"
+            gta_plan="$(dirname -- "$gta_profile")/PPSA38500-render-${up_preset}-${gta_out_h}p${gta_use_jitter:+-j${gta_use_jitter}}.json"
+            if [[ -f "$gta_gen" ]] && gta_sizes="$(python3 -I "$gta_gen" "$up_preset" "$gta_out_h" "$gta_plan" $([[ "$gta_use_jitter" == 1 ]] && echo --jitter32))"; then
+                export KYTY_RENDER_PRESET_PATCH="$gta_plan"
+                gta_render_wh="${gta_sizes%% *}"
+                gta_out_wh="${gta_sizes#* }"
+                echo "[Kyty launcher] PPSA38500: $up_preset renders at $gta_render_wh -> HLX $gta_out_wh." >&2
+            else
+                case "$up_preset" in
+                    performance|balanced|quality) ;;
+                    ultra_performance) up_preset=performance ;;
+                    *) up_preset=quality ;;
+                esac
+                if [[ "$gta_use_jitter" == 1 && -f "$title_profiles/PPSA38500-render-$up_preset-jitter32.json" ]]; then
+                    export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset-jitter32.json"
+                else
+                    export KYTY_RENDER_PRESET_PATCH="$title_profiles/PPSA38500-render-$up_preset.json"
+                fi
+            fi
         fi
         # These are the native mapping and streaming settings used in the CachyOS gameplay tests.
         export KYTY_NATIVE_GPU_VA_EXPLICIT=1 KYTY_NATIVE_GPU_VA_DEFER=0 KYTY_NATIVE_GPU_PRESPLIT_EXACT=1
         export KYTY_APR_HOST_ARCHIVE=1 KYTY_APR_ARCHIVE_CACHE=1 KYTY_APR_LOOKAHEAD="$apr_lookahead" KYTY_APR_ARCHIVE_COPY_ONCE=1
         export KYTY_AMM_UNBIND_BATCH=1 KYTY_ACM_ASYNC=1 KYTY_ACM_TWO_LEVEL=1 KYTY_ACM_STATS=0
+        # MastaG 17999d32: the indexed pass-1 AMM search (same placements as the legacy walk; compare mode 2 matched
+        # through the dense city). Only this title; an explicit value (0 legacy, 2 compare) is kept.
+        export KYTY_AMM_FAST_RESERVE="${KYTY_AMM_FAST_RESERVE:-1}"
+        # MastaG 62149999/a320334f/2c4c72cf (16-CPU hosts only: 8-core BC-250): the title's threads anywhere on CPUs
+        # 0-12, Kyty's own on 13-15, and the audio decoders (AjmWorker, kyty-acm) on Kyty's CPUs instead of the
+        # title's. A 6-core board (12 CPUs) keeps Kyty's defaults; explicit KYTY_THREAD_LAYOUT/KYTY_GUEST_CPU_THREADS win.
+        if (( $(nproc 2>/dev/null || echo 0) >= 16 )); then
+            if [[ -z "$thread_layout" ]]; then thread_layout=host; export KYTY_THREAD_LAYOUT=host; fi
+            if [[ ! -v KYTY_GUEST_CPU_THREADS ]]; then export KYTY_GUEST_CPU_THREADS=; fi
+        fi
         export KYTY_NATIVE_GPU_REGISTER_ONCE=1 KYTY_NATIVE_GPU_PACK_RESTORE=1 KYTY_NATIVE_GPU_TYPED_BASE_ELISION=1
         export KYTY_PM4_FLAT_REUSE=0 KYTY_QUIET_PLAY=1
-        export KYTY_GTA_TAA_MASK=1 KYTY_HLX_EARLY_GUIDES=1 KYTY_HLX_DESPECKLE=1 KYTY_UPSCALER_COMPOSITE_KEEP_TAA=0
+        # GTA VI [2, 336] is empirically verified as the per-frame R8 reactive/particle mask (0 on opaque geometry,
+        # non-zero on unvectored moving leaves/particles). Keep it enabled unless the user explicitly sets 0.
+        if [[ "$user_gta_taa_mask" == 0 ]]; then
+            export KYTY_GTA_TAA_MASK=0
+        else
+            export KYTY_GTA_TAA_MASK=1
+        fi
+        # In strict temporal mode (KYTY_GTA_TEMPORAL=1), default despeckle off (0) to preserve 1 px wires, foliage,
+        # and highlights; explicit KYTY_HLX_DESPECKLE always wins, and the default route stays at 1.
+        default_hlx_despeckle=1
+        if [[ "${candidate_overrides[KYTY_GTA_TEMPORAL]:-}" == 1 ]]; then
+            default_hlx_despeckle=0
+        fi
+        export KYTY_HLX_EARLY_GUIDES=1 KYTY_HLX_DESPECKLE="${user_hlx_despeckle:-$default_hlx_despeckle}" KYTY_UPSCALER_COMPOSITE_KEEP_TAA=0
         export KYTY_APR_FADVISE="$apr_fadvise" KYTY_ZAR_FADVISE=random KYTY_DUALSENSE_BT_HAPTICS=0
         # Keep the corrections available if native frame generation is enabled in the PS menu later.
         export KYTY_FRAMEGEN_EDGE="$fg_edge" KYTY_FRAMEGEN_LOCAL="$fg_local"
@@ -368,17 +499,128 @@ PYJITTER
         export KYTY_SAVEDATA_TRANSACTIONS=1
         if [[ "$up_kind" != game && "$fg_mode" == off && ( "$up_fg" == auto || "$up_fg" == fsr3 || "$up_fg" == fsr3_dynamic ) ]]; then
             up_fg=fsr3
-            case "$up_preset" in
-                performance) export KYTY_FRAMEGEN_WORKING_HEIGHT=1080 KYTY_FRAMEGEN_GUIDE_HEIGHT=1080 ;;
-                balanced) export KYTY_FRAMEGEN_WORKING_HEIGHT=1296 KYTY_FRAMEGEN_GUIDE_HEIGHT=1296 ;;
-                quality) export KYTY_FRAMEGEN_WORKING_HEIGHT=1440 KYTY_FRAMEGEN_GUIDE_HEIGHT=1440 ;;
-            esac
-            export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
-            export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
-            export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1
-            export KYTY_FRAMEGEN_TIMING="$fg_timing"
         else
             up_fg=off
+        fi
+        # The title's live resize executor is 4K-only. FG can switch independently on a fixed lower HLX output.
+        if [[ "$gta_live_requested" == 1 && "$up_kind" == hlx_* && "$fg_mode" == off &&
+              "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 &&
+              "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+              "${up_output:-2160}" != 1800 ]]; then
+            export KYTY_FRAMEGEN_LIVE=1
+            case "${up_output:-2160}/$gta_fg_lines" in
+                2160/2160|2160/1440|1440/1440|1440/1080|1080/1080) export KYTY_FRAMEGEN_LIVE_LINES="$gta_fg_lines" ;;
+                2160/|1440/|1080/) ;;
+                *) echo "[Kyty launcher] Unsupported FG height for ${up_output:-2160}p output. Frame generation left off." >&2
+                   up_fg=off ;;
+            esac
+        elif [[ -n "$gta_fg_lines" && "$up_fg" == fsr3 ]]; then
+            echo '[Kyty launcher] A live FG height was requested outside a live session. Frame generation left off.' >&2
+            up_fg=off
+        elif [[ "$up_output" == 1800 && "$up_fg" == fsr3 ]]; then
+            echo '[Kyty launcher] No GTA VI frame generation quality for 1800p output. Frame generation left off.' >&2
+            up_fg=off
+        fi
+        if [[ "$gta_fg_output_valid" != 1 ]]; then
+            echo '[Kyty launcher] Unsupported output for GTA VI frame generation. Frame generation left off.' >&2
+            up_fg=off
+            unset KYTY_FRAMEGEN_LIVE_LINES
+        fi
+        # Both live and restart-only GTA routes use the core's output-sized buffers and memory checks.
+        if [[ "$up_fg" == fsr3 || "${KYTY_FRAMEGEN_LIVE:-}" == 1 ]]; then
+            export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1 KYTY_FRAMEGEN_OPTICAL_FLOW_DIVISOR=2
+            export KYTY_FRAMEGEN_MV_CHECK=0 KYTY_FRAMEGEN_MV_DEPTH_BOUNDARY=0 KYTY_FRAMEGEN_MV_NO_ZERO=0
+            export KYTY_FRAMEGEN_RGBA8_HUD_GUARD=1 KYTY_FRAMEGEN_TIMING="$fg_timing"
+        fi
+        # v0.1.9: GTA VI HelixSR inputs. Default (launcher "GTA VI HelixSR inputs" = auto): the title's own PSSR (mfsr2)
+        # inputs on the guarded base-mode PSSR path, where the emulator turns on the checkerboard silhouette repair and
+        # the HDR tone-map bridge. "taa" keeps the v0.1.8 route: HelixSR through the TAA pass inputs. The PSSR route
+        # needs what the loader's install gate checks (src/loader/gtaPssrInstall.h): HLX DLSS, Performance (1080p ->
+        # 4K), no output override, the 12800 MiB budget, and native FG off or FSR 3 (fixed 2x on the PSSR route).
+        # Anything else keeps the TAA route for this launch. In a live PSSR session, the PS menu switches fixed 2x FG
+        # (HUD-less, interpolated at 2160p full output by default or 1440p, independent of the render size and upscaler),
+        # internal render size (1080/1296/1440), and HLX DLSS <-> HLX FSR 4 (via the separate KHL2 exposure helper) for
+        # the running session without modifying saved launcher defaults.
+        gta_inputs="${candidate_overrides[KYTY_NATIVE_PSSR]:-auto}"
+        if [[ "$gta_inputs" == auto || "$gta_inputs" == hlx-hdr ]]; then
+            if [[ "$up_kind" == hlx_dlss_e && "$up_preset" == performance && -z "$up_output" &&
+                  "${KYTY_DIRECT_MEMORY_MB:-}" == 12800 && "$fg_mode" == off && ( "$up_fg" == off || "$up_fg" == fsr3 ) &&
+                  "${candidate_overrides[KYTY_GTA_TEMPORAL]:-0}" != 1 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+                # Live PSSR graphics changes use PssrLive (KYTY_PSSR_LIVE=1), never TAA live render (KYTY_GTA_LIVE_RENDER).
+                pssr_live=0
+                if [[ "$gta_live_requested" == 1 && "$runtime_backend" == dmoraza &&
+                      "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json ]]; then
+                    pssr_live=1
+                fi
+                gta_live=0 gta_pssr=1
+                unset KYTY_FRAMEGEN_LIVE KYTY_LOG_DIRECT_MEMORY
+                # Preserve explicit opt-in GPU timestamps on the PSSR route.
+                export KYTY_FRAMEGEN_TIMING="$fg_timing"
+                export KYTY_NATIVE_PSSR=hlx-hdr KYTY_GTA_PSSR_BASE=hlx-hdr KYTY_HLX_MEMORY_GUARD=1
+                export KYTY_HLX_EARLY_START=0 KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_GUIDES=0
+                if [[ "$pssr_live" == 1 ]]; then
+                    export KYTY_PSSR_LIVE=1 KYTY_PSSR_FRAMEGEN=1 KYTY_FRAMEGEN_LIVE=1
+                    if [[ "$up_fg" == fsr3 && -z "$gta_fg_lines" ]]; then
+                        export KYTY_FRAMEGEN_LIVE_LINES=1440
+                    fi
+                else
+                    unset KYTY_PSSR_LIVE
+                    if [[ "$up_fg" == fsr3 ]]; then
+                        export KYTY_PSSR_FRAMEGEN=1
+                        export KYTY_FRAMEGEN_REQUIRE_HUDLESS=1
+                    else
+                        unset KYTY_PSSR_FRAMEGEN KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT
+                    fi
+                fi
+                if [[ "$up_fg" == fsr3 ]]; then
+                    echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K) with FSR 3 frame generation. "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
+                else
+                    echo '[Kyty launcher] PPSA38500: HelixSR on the game'"'"'s PSSR inputs (DLSS, 1080p -> 4K). "GTA VI HelixSR inputs = taa" selects the TAA inputs.' >&2
+                fi
+            else
+                echo '[Kyty launcher] PPSA38500: HelixSR on the TAA inputs for this launch (the PSSR inputs need HLX DLSS, Performance, the default output, the 12800 MiB budget and native FG off or FSR 3).' >&2
+            fi
+        fi
+        # Validated BC-250 v0.1.9 PPSA38500 performance defaults (dmoraza backend/preset, non-safe/non-audit).
+        # Every switch stays user-overridable and fails closed on stock kernels (WinMap / LiveVmFlush).
+        if [[ "$runtime_backend" == dmoraza && "$runtime_preset" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "${KYTYPS5_UPSTREAM_AUDIT:-0}" != 1 ]]; then
+            export KYTY_VRR_ANCHOR="${candidate_overrides[KYTY_VRR_ANCHOR]:-1}"
+            export KYTY_FG_VRR_EARLY_REAL="${candidate_overrides[KYTY_FG_VRR_EARLY_REAL]:-1}"
+            export KYTY_PRESENT_DIRECT_DETILE="${candidate_overrides[KYTY_PRESENT_DIRECT_DETILE]:-1}"
+            export KYTY_PRESENT_MULTI_DETILE=1
+            export KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD="${candidate_overrides[KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD]:-1}"
+            if [[ -z "$vblank_lead_ms" ]]; then export KYTY_VBLANK_LEAD_MS=6; fi
+            export KYTY_NATIVE_GPU_STREAM_VM_RENEW=1
+            export KYTY_NATIVE_GPU_STREAM_REHEAD="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_REHEAD]:-1}"
+            export KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE]:-1}"
+            export KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH="${candidate_overrides[KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH]:-2}"
+            export KYTY_NATIVE_GPU_PICK_CURSOR="${candidate_overrides[KYTY_NATIVE_GPU_PICK_CURSOR]:-1}"
+            export KYTY_SYNC_FASTPATH="${candidate_overrides[KYTY_SYNC_FASTPATH]:-1}"
+            export KYTY_APR_ONE_POLLER="${candidate_overrides[KYTY_APR_ONE_POLLER]:-1}"
+            export KYTY_AMPR_CROSS_WAKE="${candidate_overrides[KYTY_AMPR_CROSS_WAKE]:-1}"
+            export KYTY_NATIVE_GPU_CTX_PRIORITY="${candidate_overrides[KYTY_NATIVE_GPU_CTX_PRIORITY]:-low}"
+            export KYTY_AMM_VA_BATCH="${amm_va_batch:-1}"
+            export KYTY_AMM_U1="${amm_u1:-1}"
+            export KYTY_AMM_U1_MAX=32
+            export KYTY_AMM_DEMOTE="${amm_demote:-1}"
+            export KYTY_AMM_RESIDENT_PACK="${amm_resident_pack:-1}"
+            export KYTY_AMM_SKIP_RESERVED_UNMAP=1
+            export KYTY_AMM_RENDERER_BATCH=1
+            export KYTY_AMM_SKIP_PRESENT_DRAIN=1
+            export KYTY_AMM_APR_ORDER="${user_amm_apr_order:-1}"
+            export KYTY_ZAR_DONTNEED=1
+            export KYTY_HLX_PRERECORD=1
+            export KYTY_HLX_FUSED_GUIDES=1
+            export KYTY_FRAMEGEN_MEMORY_GUARD=1
+            if [[ "${gta_pssr:-0}" == 1 ]]; then
+                export KYTY_PSSR_MERGE_EOP="${candidate_overrides[KYTY_PSSR_MERGE_EOP]:-1}"
+                export KYTY_PSSR_CB_SIL=1
+                if [[ "${KYTY_FRAMEGEN_LIVE_LINES:-}" == 1440 ]]; then
+                    export KYTY_PSSR_FG_TRACKER_GO="${candidate_overrides[KYTY_PSSR_FG_TRACKER_GO]:-1}"
+                fi
+            fi
+            if [[ -z "$amm_winmap" ]]; then amm_winmap=1; fi
+            if [[ -z "$amm_winmap_batch" ]]; then amm_winmap_batch=1; fi
         fi
     fi
 fi
@@ -472,20 +714,32 @@ if [[ "$up_state" == "available" ]]; then
     if [[ -n "$up_output" ]]; then export KYTY_UPSCALE_OUTPUT="$up_output"; fi
     # Native frame generation, unless Lossless Scaling FG was chosen for this launch (one frame generator only).
     if [[ "$fg_mode" == off && ( "$up_fg" == off || ( -n "$up_fg" && "$up_fg_state" == available ) ) ]]; then export KYTY_FRAMEGEN="$up_fg"; fi
+    if [[ "$gta_live" == 1 ]]; then
+        export KYTY_GTA_LIVE_RENDER=1
+        # Verified GTA VI main display. The presenter checks the actual layout and
+        # falls back to the cached surface for conversion or incompatible flips.
+        export KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD=1
+    fi
+    if [[ "$yotei_live_requested" == 1 && "$content_title" == PPSA26344 && "$up_kind" == game &&
+          "$up_fg" == off && "$fg_mode" == off && -z "$up_output" && "$runtime_backend" == dmoraza ]]; then
+        export KYTY_YOTEI_LIVE_RENDER=1
+    fi
     auto_logs="${KYTYPS5_STATE_ROOT:-$beta_data}/logs"
     mkdir -p "$auto_logs"
     if [[ "${KYTYPS5_DIAGNOSTICS:-0}" == 1 ]]; then export KYTY_NATIVE_UPSCALER_LOG="$auto_logs/frontend-$(date +%Y%m%d-%H%M%S).jsonl"; fi
 # Without a profile (scanner unavailable or failed): the previous rule, Ghost of Yotei and its validated build.
 elif [[ -z "$up_profile" && "$up_build" == "1" && "$mode" == "upstream" && "$content_title" == "PPSA26344" && -x "$upscaler_binary" ]]; then
     selected="$upscaler_binary"
-    case "$up_kind" in auto) up_kind=hlx_fsr4 ;; esac # (that build has no automatic mode)
+    case "$up_kind" in auto|hlx_fsr4_full) up_kind=hlx_fsr4 ;; esac # (that build has no automatic mode and no HLX FSR 4 Full)
     case "$up_fg" in auto) up_fg= ;; esac
     export KYTY_UPSCALER="$up_kind" KYTY_UPSCALE_PRESET="$up_preset"
     if [[ -n "$up_output" ]]; then export KYTY_UPSCALE_OUTPUT="$up_output"; fi
     # Native frame generation, unless Lossless Scaling FG was chosen for this launch (one frame generator only).
     if [[ -n "$up_fg" && "$fg_mode" == off ]]; then export KYTY_FRAMEGEN="$up_fg"; fi
-    mkdir -p "${KYTYPS5_STATE_ROOT:-$beta_data}/logs"
-    export KYTY_NATIVE_UPSCALER_LOG="${KYTYPS5_STATE_ROOT:-$beta_data}/logs/frontend-$(date +%Y%m%d-%H%M%S).jsonl"
+    if [[ "${KYTYPS5_DIAGNOSTICS:-0}" == 1 ]]; then
+        mkdir -p "${KYTYPS5_STATE_ROOT:-$beta_data}/logs"
+        export KYTY_NATIVE_UPSCALER_LOG="${KYTYPS5_STATE_ROOT:-$beta_data}/logs/frontend-$(date +%Y%m%d-%H%M%S).jsonl"
+    fi
 fi
 
 # Some TAA titles expose their render size through startup constants rather than a live DRS controller. Apply
@@ -494,7 +748,7 @@ if [[ "$scanned_route" == 1 && -n "$up_profile" && "$up_kind" != game &&
       "$content_title" != PPSA03671 ]]; then
     preset_tool="$(dirname -- "$scanner")/kyty-render-preset"
     if [[ -f "$preset_tool" ]]; then
-        if preset_plan="$(python3 -I "$preset_tool" --profile "$up_profile" --preset "$up_preset")"; then
+        if preset_plan="$(python3 -I "$preset_tool" --profile "$up_profile" --preset "$up_preset" --output "${up_output:-2160}")"; then
             if [[ -n "$preset_plan" ]]; then export KYTY_RENDER_PRESET_PATCH="$preset_plan"; fi
         else
             # Without its render size the HLX route would run at the game's full resolution (on Demon's Souls that
@@ -533,14 +787,27 @@ if [[ "$requested_upscaler" == hlx_* || "$requested_upscaler" == auto ]]; then
         hlx_unavailable='import the HelixSR 3.4.1 runtime with --import-upscalers'
     fi
 fi
+# HLX FSR 4 Full (hlx_fsr4_full, opt-in, never a default): its DLL comes from the HelixSR import (dlls/hlx-full). Without
+# it the launch takes HLX FSR 4, which has the same inputs and needs the files checked above (Kyty falls back the same way).
+if [[ -z "$hlx_unavailable" && "${KYTY_UPSCALER:-}" == hlx_fsr4_full && ! -f "$KYTY_HLX_HOME/dlls/hlx-full/amd_fidelityfx_upscaler_dx12.dll" ]]; then
+    echo '[Kyty launcher] Reconstruction requested: hlx_fsr4_full. Effective: hlx_fsr4. HLX FSR 4 Full is not in the imported HelixSR runtime (dlls/hlx-full).' >&2
+    export KYTY_UPSCALER=hlx_fsr4
+fi
 if [[ -n "$hlx_unavailable" ]]; then
     echo "[Kyty launcher] Reconstruction requested: $requested_upscaler. Effective: game-native. To enable HLX, $hlx_unavailable." >&2
     export KYTY_UPSCALER=game
     unset KYTY_RENDER_PRESET_PATCH
     if [[ -n "$gta_profile" ]]; then
-        unset KYTY_FRAMEGEN_WORKING_HEIGHT
+        unset KYTY_FRAMEGEN_WORKING_HEIGHT KYTY_FRAMEGEN_GUIDE_HEIGHT KYTY_FRAMEGEN_LIVE_LINES KYTY_NATIVE_PSSR KYTY_GTA_PSSR_BASE KYTY_PSSR_FRAMEGEN KYTY_PSSR_LIVE KYTY_FRAMEGEN_LIVE
         export KYTY_FRAMEGEN=off
     fi
+fi
+# HLX FSR 4's skip list (HelixSR's HLX_FSR_skip.txt): named in the log before any helper starts, also when the game
+# starts with its own upscaler (the PS menu can switch to HLX FSR 4 live). Stale lines are dropped only with
+# KYTYPS5_HLX_SKIP_GUARD=1, after a backup; never while a helper runs. It never stops the launch.
+if [[ -f "$KYTY_HLX_HOME/dlls/hlx/HLX_FSR_skip.txt" || ( "$hlx_skip_retry" == 1 && -f "$KYTY_HLX_HOME/dlls/hlx/HLX_FSR_skip.kyty" ) ]]; then
+    if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" == 1 ]]; then hlx_skip_retry=0; fi
+    KYTY_HLX_SKIP_RETRY="$hlx_skip_retry" KYTY_HLX_SKIP_GUARD="$hlx_skip_guard" python3 -I "$bundle_root/prepare-runtime.py" --hlx-skip-guard "$KYTY_HLX_HOME" || true
 fi
 # KYL4 is a codec extension, not a title or a filename convention.
 archive_codec=
@@ -617,10 +884,20 @@ esac
 # in the game's log, so a crash cannot leave us guessing which executable ran.
 # These are requested settings; the backend reports what actually initializes.
 backend_fingerprint="$(sha256sum -- "$bundle_root/emulator/elf/${selected##*/}" 2>/dev/null)" || backend_fingerprint=unavailable
+eff_win_w= eff_win_h= prev_dim=
+for arg in "$@"; do
+    if [[ "$prev_dim" == --screen-width ]]; then eff_win_w="$arg"
+    elif [[ "$prev_dim" == --screen-height ]]; then eff_win_h="$arg"; fi
+    prev_dim="$arg"
+done
+render_patch_name="${KYTY_RENDER_PRESET_PATCH:-none}"
+render_patch_name="${render_patch_name##*/}"
 printf '[Kyty launcher] Backend: %s\n[Kyty launcher] Backend SHA-256: %s\n' \
     "$selected" "${backend_fingerprint%% *}" >&2
-printf '[Kyty launcher] Profile: %s; upscaler: %s; preset: %s; native frame generation: %s; Lossless Scaling: %s\n' \
+printf '[Kyty launcher] Profile: %s; upscaler: %s; preset: %s; hlx_output: %s; window: %sx%s; render_patch: %s; native frame generation: %s; Lossless Scaling: %s\n' \
     "$mode" "${KYTY_UPSCALER:-backend-default}" "${KYTY_UPSCALE_PRESET:-backend-default}" \
+    "${KYTY_UPSCALE_OUTPUT:-native}" "${eff_win_w:-default}" "${eff_win_h:-default}" \
+    "$render_patch_name" \
     "${KYTY_FRAMEGEN:-backend-default}" "$fg_mode" >&2
 
 # Apply the session's presentation settings only to an emulator game launch.
@@ -656,12 +933,72 @@ if [[ "$launch_game" == 1 && "${KYTYPS5_HDR_MODE:-auto}" != 0 ]]; then
     fi
 fi
 
-# Forward persistent per-game graphics and menu settings to all active Beta 14 backends.
+# Forward persistent per-game graphics, menu, telemetry, and explicit 0.1.2 opt-in settings.
 case "${selected##*/}" in
     kyty_emulator_native|kyty_emulator_gta_vi|kyty_emulator_archive_compat|kyty_emulator_auto_upscaler|kyty_emulator_astro|kyty_emulator_launcher_taa_fg|kyty_emulator_native_upscaler|kyty_emulator_upscaling)
         if [[ -n "$menu_settings" ]]; then export KYTY_MENU_SETTINGS="$menu_settings"; fi
         if [[ -n "$graphics_settings" ]]; then export KYTY_GRAPHICS_SETTINGS="$graphics_settings"; fi
         if [[ "$graphics_smoke" == "1" ]]; then export KYTY_GRAPHICS_SMOKE_TEST=1; fi
+        if [[ -n "$telemetry_log" ]]; then export KYTY_TELEMETRY_LOG="$telemetry_log"; fi
+        if [[ -n "$frame_times" ]]; then export KYTY_FRAME_TIMES="$frame_times"; fi
+        if [[ "$fg_fuse_present" == 0 && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then export KYTY_FG_FUSE_PRESENT=0; fi
+        if [[ -n "$hlx_timing" ]]; then export KYTY_HLX_TIMING="$hlx_timing"; fi
+        if [[ "$hlx_fused_guides" == 0 ]]; then export KYTY_HLX_FUSED_GUIDES=0; fi
+        if [[ "$upscaler_fit" == 1 ]]; then export KYTY_UPSCALER_FIT=1; fi
+        if [[ -n "$upscaler_log" ]]; then export KYTY_NATIVE_UPSCALER_LOG="$upscaler_log"; fi
+        if [[ -n "$native_gpu_ctl" ]]; then export KYTY_NATIVE_GPU_CTL="$native_gpu_ctl"; fi
+        if [[ -n "$upscaler_stall" ]]; then export KYTY_NATIVE_UPSCALER_STALL="$upscaler_stall"; fi
+        if [[ -n "$vblank_lead_ms" ]]; then export KYTY_VBLANK_LEAD_MS="$vblank_lead_ms"; fi
+        if [[ -n "$user_vrr" ]]; then export KYTY_VRR="$user_vrr"; fi
+        ;;
+esac
+case "${selected##*/}" in
+    kyty_emulator_native|kyty_emulator_gta_vi|kyty_emulator_archive_compat)
+        if [[ -n "$kfd_flush_on_map" ]]; then export KYTY_NATIVE_GPU_KFD_FLUSH_ON_MAP="$kfd_flush_on_map"; fi
+        if [[ -n "$atomic_align" ]]; then export KYTY_NATIVE_GPU_ATOMIC_ALIGN="$atomic_align"; fi
+        if [[ -n "$thread_layout" ]]; then export KYTY_THREAD_LAYOUT="$thread_layout"; fi
+        if [[ -n "$thread_rt" ]]; then export KYTY_THREAD_RT="$thread_rt"; fi
+        if [[ -n "$amm_va_batch" ]]; then export KYTY_AMM_VA_BATCH="$amm_va_batch"; fi
+        if [[ -n "$amm_u1" ]]; then export KYTY_AMM_U1="$amm_u1"; fi
+        if [[ -n "$amm_demote" ]]; then export KYTY_AMM_DEMOTE="$amm_demote"; fi
+        if [[ -n "$amm_resident_pack" ]]; then export KYTY_AMM_RESIDENT_PACK="$amm_resident_pack"; fi
+        if [[ -n "$kept_remap" ]]; then export KYTY_NATIVE_GPU_KEPT_REMAP="$kept_remap"; fi
+        if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+            for name in "${!candidate_overrides[@]}"; do
+                case "$name" in
+                    KYTY_NATIVE_GPU_STREAM_SLICE_DW|KYTY_NATIVE_GPU_STREAM_SLICE_WORK|KYTY_NATIVE_GPU_STREAM_SLICE_MS10)
+                        [[ "${candidate_overrides[$name]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || continue ;;
+                    KYTY_PSSR_TRACKER_GO|KYTY_PSSR_FG_TRACKER_GO|KYTY_PSSR_MERGE_EOP|KYTY_NATIVE_GPU_STREAM_REHEAD|KYTY_NATIVE_GPU_STREAM_SLOT_RELEASE|KYTY_NATIVE_GPU_STREAM_YIELD|KYTY_NATIVE_GPU_HANDLES_CACHE|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_LABEL_AHEAD|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_TRANSLATE_SPLIT|KYTY_EVENT_FLAG_WAKE_UNLOCKED|KYTY_AMPR_CROSS_WAKE|KYTY_SYNC_FASTPATH|KYTY_APR_ONE_POLLER)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_NATIVE_GPU_STREAM_LIVE_FLUSH|KYTY_FLIP_RATE|KYTY_AMM_FAST_RESERVE|KYTY_APR_DIRECT)
+                        [[ "${candidate_overrides[$name]}" =~ ^[012]$ ]] || continue ;;
+                    KYTY_NATIVE_GPU_ACB_CUS_PER_SH|KYTY_NATIVE_GPU_GS_CUS_PER_SH)
+                        [[ "${candidate_overrides[$name]}" =~ ^(0|2|4|6|8|10|12|14|16)$ ]] || continue ;;
+                    KYTY_DIRECT_MEMORY_SHRINK_MB)
+                        [[ "$content_title" == PPSA01341 && "${candidate_overrides[$name]}" =~ ^(0|512|1024|2048)$ ]] || continue ;;
+                    KYTY_NATIVE_GPU_CTX_PRIORITY)
+                        case "${candidate_overrides[$name]}" in normal|low|very_low) ;; *) continue ;; esac ;;
+                    # Presentation pacing A/B switches (all off unless set): VRR due-time anchoring, direct detile of
+                    # native display buffers, fixed-2x FG early real on idle VRR vblanks, and the SetFlip submit depth
+                    # (0 off, 2..16 frames; the queue holds 16).
+                    KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL|KYTY_NATIVE_GPU_COND_WAITS_NATIVE|KYTY_GUEST_MUTEX_FAST)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_FLIP_SUBMIT_DEPTH)
+                        [[ "${candidate_overrides[$name]}" =~ ^(0|[2-9]|1[0-6])$ ]] || continue ;;
+                    # GTA VI live render / Helix image A/B switches (off unless set): in-place live resize under Helix,
+                    # the read-only image probe, and FidelityFX's perceptual-colour flag on the display-referred route.
+                    KYTY_GTA_LIVE_INPLACE|KYTY_GTA_IMAGE_PROBE|KYTY_GTA_TEMPORAL)
+                        [[ "${candidate_overrides[$name]}" =~ ^[01]$ ]] || continue ;;
+                    KYTY_HLX_COLOR_TRANSFER)
+                        [[ "${candidate_overrides[$name]}" == srgb ]] || continue ;;
+                    # PSSR packets on the native path (PS5 Pro mode only): probe logs them, linear writes a spatial
+                    # upscale into their output on the GPU. hlx-hdr explicitly selects the linear HDR contract.
+                    KYTY_NATIVE_PSSR)
+                        [[ "${candidate_overrides[$name]}" =~ ^(probe|linear|hlx-hdr)$ ]] || continue ;;
+                esac
+                export "$name=${candidate_overrides[$name]}"
+            done
+        fi
         ;;
 esac
 
@@ -671,7 +1008,10 @@ case "${selected##*/}" in
         # Helix hand-off (0.1.1): the rest of the frame waits for the helper's job in the kernel instead of on the CPU,
         # and the helper's job starts on the GPU as soon as the game's work before it ends. Both fall back to the old
         # hand-off by themselves (older helper, compute-ring boundary, a fence already signalled). KYTYPS5_HLX_EARLY=0: off.
-        if [[ "${KYTYPS5_HLX_EARLY:-1}" != 0 ]]; then
+        # The GTA VI PSSR route was validated with the original hand-off: keep the early start and release off there.
+        if [[ "${gta_pssr:-0}" == 1 ]]; then
+            export KYTY_HLX_EARLY_RELEASE=0 KYTY_HLX_EARLY_START=0
+        elif [[ "${KYTYPS5_HLX_EARLY:-1}" != 0 ]]; then
             export KYTY_HLX_EARLY_RELEASE=1 KYTY_HLX_EARLY_START=1
         else
             unset KYTY_HLX_EARLY_RELEASE KYTY_HLX_EARLY_START
@@ -711,10 +1051,67 @@ if [[ "$runtime_backend" != dmoraza || "$runtime_preset" != dmoraza || ( -n "$ru
         printf '[runtime tuning] Backend: %s; performance profile: %s\n' "$runtime_backend" "$runtime_preset" >&2
     fi
 fi
+# The bundled trainer generates verification data from the original local ELF.
+# Off by default; exact title/profile, normal launch and native core only.
+if [[ "$trainer_request" == 1 ]]; then
+    if [[ "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 && "$runtime_backend" == dmoraza &&
+          "$content_title" == PPSA38500 && "$selected" == "$gta_binary" &&
+          "${gta_profile##*/}" == PPSA38500-01.002.001-f32c890c6adf.tested.json &&
+          -f "$bundle_root/kerosene/libkerosene_probe.so" ]]; then
+        export KYTY_KEROSENE_PROBE_PATH="$bundle_root/kerosene/libkerosene_probe.so"
+        echo '[Kyty launcher] Integrated offline trainer requested. Core will verify the original local image.' >&2
+    else
+        echo '[Kyty launcher] Integrated trainer not available for this launch; continuing without it.' >&2
+    fi
+fi
+# Etisare WinMap is opt-in on the unified core. Validate after all route and preset changes.
+# Match gemWinMap.h's numbers and units, bounded to the low 1 TiB guest address space.
+valid_dmem_ranges() {
+    [[ -n "$1" && ${#1} -le 512 ]] || return 1
+    python3 -I - "$1" <<'PYWIN'
+import re, sys
+
+def number(text):
+    match = re.fullmatch(r' *(0[xX][a-fA-F0-9]+|[0-9]+)(?:([kKmMgGtT])(?:i?B)?)? *', text)
+    if not match:
+        raise SystemExit(1)
+    digits, unit = match.groups()
+    value = int(digits, 16 if digits.lower().startswith('0x') else 10)
+    return value << (10 * ' KMGT'.index(unit.upper()) if unit else 0)
+
+ranges = sys.argv[1].split(',')
+if len(ranges) > 8:
+    raise SystemExit(1)
+for item in ranges:
+    if item.count('+') != 1:
+        raise SystemExit(1)
+    base, size = map(number, item.split('+'))
+    if not base or not size or (base | size) % 65536 or base + size > 1 << 40:
+        raise SystemExit(1)
+PYWIN
+}
+unset KYTY_AMM_WINMAP KYTY_AMM_WINMAP_BATCH KYTY_DMEM_WINMAP KYTY_DMEM_WINMAP_RANGES
+if [[ "$mode" == upstream && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" == 0 &&
+      ( "$selected" == "$upstream" || "$selected" == "$gta_binary" || "$selected" == "$bundle_root/emulator/kyty_emulator_archive_compat" ) ]]; then
+    case "$amm_winmap" in 0|1|2) export KYTY_AMM_WINMAP="$amm_winmap" ;; esac
+    case "$dmem_winmap" in 0|1|2) export KYTY_DMEM_WINMAP="$dmem_winmap" ;; esac
+    if [[ "$dmem_winmap" == [12] ]] && valid_dmem_ranges "$dmem_ranges"; then
+        export KYTY_DMEM_WINMAP_RANGES="$dmem_ranges"
+    fi
+    if [[ "$amm_winmap" == [12] || "$dmem_winmap" == [12] ]]; then
+        case "$amm_winmap_batch" in 0|1) export KYTY_AMM_WINMAP_BATCH="$amm_winmap_batch" ;; esac
+    fi
+fi
+# The paired graphics audit uses the same mapping policy in every arm.
+# Apply it after the runtime resolver, including safe launch and helper retries.
+if [[ "${KYTYPS5_UPSTREAM_AUDIT:-0}" == 1 || "${KYTY_NATIVE_GPU_LABEL_AHEAD:-0}" == 1 ]]; then
+    export KYTY_PRESENT_DIRECT_DETILE=0 KYTY_AMM_WINMAP=0 KYTY_DMEM_WINMAP=0
+    unset KYTY_AMM_WINMAP_BATCH KYTY_DMEM_WINMAP_RANGES
+fi
 # Report the delivered settings for launcher diagnostics. Driver activation is logged by the core.
 while IFS= read -r name; do
     case "$name" in
-        KYTY_AMM_*|KYTY_APR_*|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_VM_RENEW|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP)
+        KYTY_AMM_*|KYTY_DMEM_WINMAP*|KYTY_APR_*|KYTY_THREAD_LAYOUT|KYTY_GUEST_CPU_THREADS|KYTY_SYNC_FASTPATH|KYTY_NATIVE_GPU_TRANSLATE_FAST|KYTY_NATIVE_GPU_LABEL_AHEAD|KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD|KYTY_NATIVE_GPU_PICK_CURSOR|KYTY_NATIVE_GPU_VA*|KYTY_NATIVE_GPU_PRESPLIT_EXACT|KYTY_NATIVE_GPU_STREAM_*|KYTY_NATIVE_GPU_CTX_PRIORITY|KYTY_AMPR_CROSS_WAKE|KYTY_PSSR_TRACKER_GO|KYTY_PSSR_FG_TRACKER_GO|KYTY_PSSR_MERGE_EOP|KYTY_NATIVE_GPU_TYPED_BASE_ELISION|KYTY_NATIVE_GPU_VM_*|KYTY_FRAMEGEN_*|KYTYPS5_NO_SWAP|KYTY_VRR_ANCHOR|KYTY_PRESENT_DIRECT_DETILE|KYTY_FG_VRR_EARLY_REAL|KYTY_FLIP_SUBMIT_DEPTH|KYTY_VBLANK_LEAD_MS|KYTY_VRR|KYTY_GTA_LIVE_INPLACE|KYTY_GTA_IMAGE_PROBE|KYTY_GTA_TEMPORAL|KYTY_HLX_COLOR_TRANSFER|KYTY_NATIVE_PSSR|KYTY_PSSR_LIVE|KYTY_PSSR_FRAMEGEN)
             printf '[runtime effective] %s=%s\n' "$name" "${!name}" >&2 ;;
     esac
 done < <(compgen -e)
@@ -775,6 +1172,57 @@ elif [[ "$launch_game" == 1 && -r /sys/module/zswap/parameters/enabled && -r /sy
         echo '[Kyty launcher] Warning: host zswap.shrinker_enabled=N can OOM-kill Helix/FrameGen on 16 GB BC-250; install opt-in helper via AppRun --install-zswap-helper.' >&2
     fi
 fi
+# KYTYPS5_OOM_ADJ=<n> (the env file, or env-default for every game; unset: off): Kyty and everything it starts get
+# oom_score_adj <n> (-999 to 1000) instead of the session's 200, so that when RAM runs out the kernel's OOM killer picks
+# another process first (a lower value is picked later; system services have 0). Called in the block below that runs
+# Kyty: $BASHPID is that subshell, and the processes it starts inherit the value; this script, the videos and Steam's
+# helpers keep theirs. HLX's helper still sets 1000 for itself (nativeUpscaler.cpp), so it stays first in line. A value
+# below the current one needs root: choom then runs through sudo -n (never asks for a password; refused, the log says so
+# and the game starts as before). -1000 (never killed) is refused: the kernel would kill everything else first.
+# gamescope and its Xwayland servers (this user's) get the same value when it is lower than theirs (never raised): the
+# game ends with them, and at the session's 200 they were next in line after HLX's helper. At the same value the kernel
+# picks the process with more memory first (Kyty, several GB, before gamescope's ~50 MB), so a game that has to go goes
+# before the display it runs on. They keep the value after the game: they are the session (Steam's UI runs on them), and
+# the next start sets the same; a restarted gamescope session starts at 200 again.
+oom_adj_display() { # <value>
+	local p cur now
+	for p in $(pgrep -u "$(id -u)" -x 'gamescope|gamescope-wl|Xwayland'); do
+		cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null) || continue
+		if [ "$cur" -le "$1" ]; then
+			echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p left at $cur (not above $1)"
+			continue
+		fi
+		"$choom" -n "$1" -p "$p" >/dev/null 2>&1 || sudo -n "$choom" -n "$1" -p "$p" >/dev/null 2>&1 || true
+		now=$(cat "/proc/$p/oom_score_adj" 2>/dev/null) || continue
+		echo "oom_score_adj: $(cat "/proc/$p/comm" 2>/dev/null) $p $([ "$now" = "$1" ] && echo "$now (was $cur)" || echo "not set, left at $now")"
+	done
+}
+oom_adj() {
+	local want=${KYTYPS5_OOM_ADJ:-} cur now choom
+	[ -n "$want" ] || return 0
+	cur=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	case ${want#-} in '' | *[!0-9]*) want=x ;; *) [ ${#want} -gt 5 ] && want=x ;; esac
+	[ "$want" = x ] || want=$(( ${want%%[0-9]*}10#${want#-} ))   # (10#: 0500 is 500, not octal)
+	if [ "$want" = x ] || [ "$want" -lt -999 ] || [ "$want" -gt 1000 ]; then
+		echo "oom_score_adj: KYTYPS5_OOM_ADJ='$KYTYPS5_OOM_ADJ' is not -999 to 1000: left at $cur"
+		return 0
+	fi
+	choom=$(command -v choom || echo /usr/bin/choom)
+	"$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1 || sudo -n "$choom" -n "$want" -p "$BASHPID" >/dev/null 2>&1 || true
+	now=$(cat "/proc/$BASHPID/oom_score_adj" 2>/dev/null)
+	if [ "$now" = "$want" ]; then
+		echo "oom_score_adj $now for Kyty and what it starts (KYTYPS5_OOM_ADJ; was $cur)"
+	else
+		echo "oom_score_adj: $want not set (KYTYPS5_OOM_ADJ; below $cur it needs sudo -n $choom): left at $now"
+	fi
+	if [[ "$now" == "$want" ]]; then oom_adj_display "$want"; fi
+	return 0
+}
+# Optional OOM preference. Never change host scores in a dry run, safe launch, or reference backend.
+if [[ "$launch_game" == 1 && "$runtime_backend" == dmoraza && "${KYTYPS5_SAFE_LAUNCH:-0}" != 1 ]]; then
+    oom_adj
+fi
+
 # Allow swap by default on 16 GB BC-250 so cold host/desktop pages can swap out under heavy GTT pressure.
 # Set KYTYPS5_NO_SWAP=1 to explicitly opt into a MemorySwapMax=0 transient scope.
 if [[ "$launch_game" == 1 && "${KYTYPS5_NO_SWAP:-0}" == 1 && "${PS5_MINIMAL_SESSION:-0}" != 1 ]] &&

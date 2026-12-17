@@ -1,4 +1,6 @@
+#include "graphics/native_gpu/upscaler/pssrLive.h"
 #include "common/quietPlay.h"
+#include "diagnostics/criticalPath.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -9,12 +11,15 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/presentSource.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
+#include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/directPresent.h"
@@ -24,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -45,11 +51,13 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
+	bool          fg_generated = false;
+	uint64_t      fg_parent    = 0; // trace only: newer real boundary for a generated image
 	uint64_t      fg_boundary  = 0; // frame generation: the boundary whose guides are this frame's (SetFrameGuides)
 
 	[[nodiscard]] bool IsHdr() const { return (source_flags & 4u) != 0; }
 	[[nodiscard]] bool IsLinear() const { return (source_flags & 8u) != 0; }
-	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+	bool Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, bool optional = false);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
@@ -92,8 +100,12 @@ public:
 		return m_format;
 	}
 
-	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format) {
+	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format, bool ahead = false) {
 		m_mutex.Lock();
+		if (ahead && m_free.empty()) {
+			m_mutex.Unlock();
+			return nullptr;
+		}
 		// A synchronized flip may need more frames than the swapchain has images.
 		// Queue capacity bounds growth; waiting here can prevent its master from recording.
 		if (m_free.empty()) {
@@ -103,8 +115,13 @@ public:
 		}
 		auto pick = std::ranges::find_if(m_free, [&](const auto* frame) {
 			return frame->image.extent.width == extent.width &&
-			       frame->image.extent.height == extent.height && frame->image.format == format;
+			       frame->image.extent.height == extent.height && frame->image.format == format &&
+			       (!ahead || m_scheduler.IsFree(frame->present_tick));
 		});
+		if (ahead && pick == m_free.end()) {
+			m_mutex.Unlock();
+			return nullptr;
+		}
 		if (pick == m_free.end()) {
 			pick = std::ranges::find_if(m_free, [](const auto* frame) { return frame->image.image == nullptr; });
 		}
@@ -120,6 +137,7 @@ public:
 		}
 		m_free.pop_back();
 		frame->busy         = true;
+		frame->fg_generated = false;
 		frame->last_acquire = ++m_acquisitions;
 		// Idle frames of another size or format (the startup's blank frames in the swapchain's format, a mode the
 		// title left) give their image back after ~2 s unused: each is a whole frame of GPU memory, which is RAM here.
@@ -140,7 +158,7 @@ public:
 		}
 		m_mutex.Unlock();
 
-		m_scheduler.Wait(frame->present_tick);
+		if (!ahead) m_scheduler.Wait(frame->present_tick);
 		return frame;
 	}
 
@@ -163,7 +181,7 @@ private:
 	uint64_t                                       m_acquisitions = 0;
 };
 
-void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format) {
+bool Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, bool optional) {
 	if (extent.width == 0 || extent.height == 0 || format == vk::Format::eUndefined) {
 		EXIT("unsupported prepared frame, extent=%ux%u format=%d\n", extent.width, extent.height,
 		     static_cast<int>(format));
@@ -177,7 +195,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	                        dst.extent.height == extent.height && dst.format == format &&
 	                        (!storage || static_cast<bool>(dst.usage & vk::ImageUsageFlagBits::eStorage));
 	if (compatible) {
-		return;
+		return true;
 	}
 
 	const auto required =
@@ -212,9 +230,11 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
+		if (optional) return false;
 		EXIT("failed to allocate prepared presentation image, extent=%ux%u format=%d\n",
 		     extent.width, extent.height, static_cast<int>(format));
 	}
+	return true;
 }
 
 void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout,
@@ -311,7 +331,7 @@ public:
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present();
+	[[nodiscard]] Status Present(const Presenter::Frame* source);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -454,6 +474,8 @@ struct Presenter::Impl {
 	std::atomic<uint32_t> direct_streak {0};
 	std::atomic_bool      hdr_ever {false};
 	std::unique_ptr<FrameGen::Generator> fg;
+    // Own the asynchronous retirement; its future joins before the presenter/device is destroyed.
+    std::future<void> fg_reclaim;
 	Frame*                               fg_real = nullptr;
 	std::deque<FgReal>                   fg_reals;            // dynamic: arrived real frames, the newest last
 	std::deque<uint64_t>                 fg_gaps;             // their recent arrival gaps, in ticks
@@ -1082,12 +1104,18 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	submit.AddSignal(m_render_complete[m_image_index]);
-	const auto tick                       = scheduler.Submit(submit);
+	auto* trace = Kyty::CriticalPath::Get();
+	const auto before = trace ? Kyty::CriticalPath::Now() : 0;
+	const auto tick = scheduler.Submit(submit);
+	if (trace) {
+		trace->Put(Kyty::CriticalPath::Event::PresentSubmit, tick, before, Kyty::CriticalPath::Now(),
+		           scheduler.GetMasterSemaphore().KnownGpuTick());
+	}
 	m_image_acquired_ticks[m_frame_index] = tick;
 	return tick;
 }
 
-Swapchain::Status Swapchain::Present() {
+Swapchain::Status Swapchain::Present(const Presenter::Frame* source) {
 	const auto         ready = m_render_complete[m_image_index];
 	vk::PresentInfoKHR present {};
 	present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1097,10 +1125,22 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+	namespace cp = Kyty::CriticalPath;
+	auto* trace = cp::Get();
+	uint64_t before = 0, after = 0;
 	vk::Result result;
 	{
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+		if (trace) before = cp::Now();
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		if (trace) after = cp::Now();
+	}
+	if (source && !source->blank && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
+		NativeUpscaler::PssrLive::Presented(source->fg_generated ? source->fg_parent : source->fg_boundary, source->fg_generated);
+	}
+	if (trace && source && !source->blank) {
+		trace->Put(cp::Event::Present, source->fg_generated ? source->fg_parent : source->fg_boundary,
+		           before, after, source->fg_generated, static_cast<uint32_t>(result), source->present_tick, ImageCount());
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
@@ -1124,7 +1164,20 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 Presenter::~Presenter() = default;
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
+                                          uint64_t video_out_format, bool headset, bool native_eop) {
+	return *PrepareFrameImpl(buffer, info, video_out_format, headset, false, native_eop);
+}
+
+Presenter::Frame* Presenter::TryPrepareFrameAhead(CommandBuffer& buffer, const ImageInfo& info,
+                                                  uint64_t video_out_format) {
+	std::vector<NativeGpu::NativeDmabufPiece> pieces;
+	if (!m_impl->window.graphic_ctx.dma_buf_import_enabled ||
+	    !NativeGpu::ShadowDmabufPieces(info.data.address, info.data.size, pieces)) return nullptr;
+	return PrepareFrameImpl(buffer, info, video_out_format, false, true, false);
+}
+
+Presenter::Frame* Presenter::PrepareFrameImpl(CommandBuffer& buffer, const ImageInfo& info,
+                                             uint64_t video_out_format, bool headset, bool ahead, bool native_eop) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -1138,11 +1191,63 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			break;
 		default: break;
 	}
-	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
+	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format, ahead);
+	if (frame == nullptr) return nullptr;
 	frame->source_flags = VideoOutSourceFlags(video_out_format);
 	frame->blank        = false;
 	frame->fg_boundary  = 0;
+	if (ahead) {
+		(void)m_impl->renderer.InvalidateMemory(info.data.address, info.data.size, true);
+	}
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
+	static const bool direct_upload = [] {
+		const char* value = std::getenv("KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD");
+		return value && value[0] == '1';
+	}();
+	// PresentSource: KYTY_NATIVE_GPU_DIRECT_FRAME_UPLOAD detiles the mirror into the frame, KYTY_PRESENT_DIRECT_DETILE
+	// also reads supported display fragments in place (falling back to the mirror, then to the texture-cache path).
+	auto&      scheduler = m_impl->renderer.GetCommandScheduler();
+	const auto path      = PresentSource::Choose(direct_upload, PresentDirectDetile(), native_eop, headset,
+	                                             CanUploadNativeVideoOut(info, frame_format),
+	                                             scheduler.Active() && &scheduler.Current() == &buffer);
+	if (path != PresentSource::Path::TextureCache) {
+		{
+			bool       in_place = false;
+			const auto linear =
+			    m_impl->renderer.GetTextureCache().DetileNativeVideoOut(info, path == PresentSource::Path::InPlace, &in_place);
+			if (path == PresentSource::Path::InPlace) {
+				// Under the renderer lock. Once each way, then a count every 3600 direct flips.
+				static uint64_t direct_flips = 0, mirrored = 0;
+				direct_flips++;
+				mirrored += in_place ? 0 : 1;
+				if (direct_flips == 1 || (!in_place && mirrored == 1) || direct_flips % 3600 == 0) {
+					std::fprintf(stderr,
+					             "presenter: KYTY_PRESENT_DIRECT_DETILE: %ux%u format %u %s; %llu of %llu direct flips "
+					             "took the mirror\n",
+					             info.extent.width, info.extent.height, static_cast<unsigned>(frame_format),
+					             !linear.buffer ? "has no native source (texture-cache path)"
+					             : in_place     ? "read in place"
+					                            : "is in several pieces (mirror copy)",
+					             static_cast<unsigned long long>(mirrored), static_cast<unsigned long long>(direct_flips));
+				}
+			}
+			if (linear.buffer) {
+				frame->Configure(m_impl->window.graphic_ctx, {info.extent.width, info.extent.height}, frame_format);
+				const auto command = buffer.Handle();
+				frame->Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+				const auto copies = info.BufferCopies(linear.offset);
+				Image::RecordUpload(command, frame->image.image, copies, linear.buffer, linear.offset, linear.size);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+				static bool reported = false; // under the renderer lock
+				if (!reported) {
+					reported = true;
+					std::fprintf(stderr, "presenter: direct native EOP upload active (%ux%u, format %u)\n",
+					             info.extent.width, info.extent.height, static_cast<unsigned>(frame_format));
+				}
+				return frame;
+			}
+		}
+	}
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
@@ -1156,7 +1261,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		               vk::AccessFlagBits2::eTransferRead);
 		Vr::OpenXrQueueEyeSource(buffer, frame->image);
 	}
-	return *frame;
+	return frame;
 }
 
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
@@ -1220,12 +1325,12 @@ void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	auto&             impl = *m_impl;
 	static uint64_t fg_present_inputs = 0;
-	if (FrameGen::Enabled() && (++fg_present_inputs <= 3 || fg_present_inputs % 600 == 0)) {
+	if (!Common::QuietPlay() && FrameGen::Enabled() && (++fg_present_inputs <= 3 || fg_present_inputs % 600 == 0)) {
 		std::fprintf(stderr, "[frame generation] present layers=%zu first_bus=%d active=%d\n", layers.size(),
 		             layers.empty() ? -1 : layers[0].bus, FrameGen::Active() ? 1 : 0);
 	}
 	if (impl.fg != nullptr) {
-		impl.fg->Retire([&](uint64_t tick) { return impl.present_scheduler.IsFree(tick); });
+		impl.fg->Retire(impl.present_scheduler.GetMasterSemaphore());
 	}
 	// A real frame still waiting for its tick goes first (a flip came before it), then this one.
 	(void)impl.PresentPendingReal();
@@ -1311,13 +1416,14 @@ void Presenter::Impl::Present() {
 		}();
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
+		NativeGpu::ShadowYieldGfxRing();
 		const auto tick = swapchain.Submit(present_scheduler);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;
 			}
 		}
-		status = swapchain.Present();
+		status = swapchain.Present(layers[0].frame);
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;
@@ -1325,6 +1431,7 @@ void Presenter::Impl::Present() {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		PerformanceOverlayRecordDisplayPresent(layers[0].frame != nullptr && layers[0].frame->fg_generated);
 		return;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
@@ -1335,8 +1442,9 @@ void Presenter::Discard(Frame& frame) {
 	m_impl->frames.Release(&frame);
 }
 
-bool Presenter::PresentPendingFrame() {
+bool Presenter::PresentPendingFrame(bool allow_repeat) {
 	Common::LockGuard lock(m_impl->present_mutex);
+	if (!allow_repeat && m_impl->fg_real == nullptr) return false;
 	return m_impl->PresentPendingReal();
 }
 
@@ -1435,12 +1543,16 @@ bool Presenter::Impl::DynamicTick() {
 		return false;
 	}
 	if (fg != nullptr) {
-		fg->Retire([&](uint64_t tick) { return present_scheduler.IsFree(tick); });
+		fg->Retire(present_scheduler.GetMasterSemaphore());
 	}
 	uint64_t gap = 1;
 	for (const uint64_t g: fg_gaps) gap = std::max(gap, g);
 	gap                 = std::min<uint64_t>(gap, 4);
 	const uint64_t tau  = fg_tick - (gap - 1); // the content time this vblank shows, in ticks
+	if (auto* trace = Kyty::CriticalPath::Get()) {
+		trace->Put(Kyty::CriticalPath::Event::DynamicTick, Kyty::CriticalPath::Now(), fg_tick, gap - 1,
+		           fg_reals.size(), fg_reals.back().frame->fg_boundary);
+	}
 	// A: the newest real frame at or before tau; B: the one after it.
 	size_t a = 0;
 	for (size_t i = 0; i < fg_reals.size(); i++) {
@@ -1503,7 +1615,9 @@ bool Presenter::Impl::DynamicTick() {
 		generated        = frames.Acquire(out_extent, B->frame->image.format);
 		generated->source_flags = B->frame->source_flags;
 		generated->blank        = false;
+		generated->fg_generated = true;
 		generated->fg_boundary  = 0;
+		generated->fg_parent    = B->frame->fg_boundary;
 		generated->Configure(window.graphic_ctx, out_extent, B->frame->image.format);
 		B->frame->Transit(command->Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command->Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
@@ -1568,7 +1682,7 @@ static void CountFgPresent(bool generated) {
 
 bool Presenter::Impl::PresentPendingReal() {
 	if (fg_real == nullptr) {
-		if (fg_repeat && layers[0].frame != nullptr) {
+		if (fg_repeat && layers[0].frame != nullptr && NativeUpscaler::FrameGenActive()) {
 			fg_repeat = false;
 			Present();
 			return true;
@@ -1589,15 +1703,36 @@ bool Presenter::Impl::PresentPendingReal() {
 
 // Called with present_mutex held and `real` this flip's main-bus frame (owned: busy).
 bool Presenter::Impl::TryFrameGen(Frame& real) {
-	if (!FrameGen::Active()) {
-		fg.reset(); // off or paused: its FidelityFX contexts and images go (about 200 MB; RAM is scarce here)
-		return false;
-	}
+	if (fg_reclaim.valid()) {
+        if (fg_reclaim.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        fg_reclaim.get();
+    }
+    if (!FrameGen::Active()) {
+        if (NativeUpscaler::LiveFrameGenSession()) {
+            if (fg != nullptr) {
+                fg->Reset();
+                if (fg->Quiescent()) {
+                    // Every FG command has completed. Never wait for unrelated Vulkan/native work.
+                    // Keep the presenter running while the driver destroys the private FG allocations.
+                    fg->ReleaseQuiescent();
+                    fg_reclaim = std::async(std::launch::async, [old = std::move(fg)]() mutable {
+                        std::fprintf(stderr,"[live FG] Vulkan reclaim begin\n");
+                        old.reset();
+                        std::fprintf(stderr,"[live FG] Vulkan reclaim complete\n");
+                    });
+                }
+            }
+        } else {
+            fg.reset();
+        }
+        return false;
+    }
 	if (fg == nullptr) {
+		if (!NativeUpscaler::FgPresenterCanStart()) return false;
 		fg = std::make_unique<FrameGen::Generator>(window.graphic_ctx);
 	}
 	static uint64_t fg_inputs = 0;
-	if (++fg_inputs <= 3 || fg_inputs % 600 == 0) {
+	if (!Common::QuietPlay() && (++fg_inputs <= 3 || fg_inputs % 600 == 0)) {
 		std::fprintf(stderr, "[frame generation] input %llu: format=%u hdr=%u blank=%u usage=0x%x guides=%llu\n",
 		             static_cast<unsigned long long>(fg_inputs), static_cast<unsigned>(real.image.format), real.IsHdr() ? 1u : 0u,
 		             real.blank ? 1u : 0u, static_cast<unsigned>(static_cast<VkImageUsageFlags>(real.image.usage)),
@@ -1610,8 +1745,10 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 	fg->SetHdr(real.IsHdr());
 	const vk::Extent2D extent {real.image.extent.width, real.image.extent.height};
 	auto&              command = present_scheduler.BeginCommand();
-	real.Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
 	const FrameGen::Target source {real.image.image, real.image.format, extent, real.image.usage, real.fg_boundary, real.IsLinear()};
+	if (fg->NeedsRealTransferSrc(source)) {
+		real.Transit(command.Handle(), vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	}
 	Frame*                 generated = nullptr;
 	bool                   shown     = false;
 	bool                   dumping   = false;
@@ -1620,19 +1757,38 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		generated        = frames.Acquire(out_extent, real.image.format);
 		generated->source_flags = real.source_flags;
 		generated->blank        = false;
+		generated->fg_generated = true;
 		generated->fg_boundary  = 0;
-		generated->Configure(window.graphic_ctx, out_extent, real.image.format);
+		generated->fg_parent    = real.fg_boundary;
+		if (!generated->Configure(window.graphic_ctx, out_extent, real.image.format, true) ||
+		    !(generated->image.usage & vk::ImageUsageFlagBits::eStorage)) {
+			// Begin already recorded the guide copies. Retire that submission normally and present only the real frame.
+			const auto tick = present_scheduler.Submit();
+			fg->Submitted(tick);
+			real.present_tick = std::max(real.present_tick, tick);
+			frames.Release(generated);
+			fg->Reset();
+			NativeUpscaler::FgPresenterFailed();
+			return false;
+		}
 		real.Transit(command.Handle(), vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
 		generated->Transit(command.Handle(), vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite);
 		const FrameGen::Target output {generated->image.image, generated->image.format, out_extent, generated->image.usage};
-		shown = (generated->image.usage & vk::ImageUsageFlagBits::eStorage) && fg->Record(command.Handle(), source, output);
+		shown = fg->Record(command.Handle(), source, output);
 		dumping = shown && fg->DumpRecord(command.Handle(), source, output); // (diagnostic, KYTY_FRAMEGEN_DUMP)
 		generated->image.state = {vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
 		                          vk::ImageLayout::eGeneral};
 	}
 	// Fast path: fuse FrameGen + Swapchain Present into a single vkQueueSubmit so `generated` stays hot in L2
 	// for the swapchain blit and we avoid a second kernel CS submission + GPU queue bubble per generated frame.
-	if (shown && !dumping && swapchain.Exists() && !swapchain.NeedsResize() && swapchain.ImageCount() > 0 &&
+	// A/B: submit interpolation before acquiring the swapchain image, as in MastaG's fixed 2x path.
+	static const bool fuse_fg_present = [] {
+		const char* v = std::getenv("KYTY_FG_FUSE_PRESENT");
+		const bool fused = v == nullptr || v[0] != '0';
+		std::fprintf(stderr, "[FG pacing] interpolation/present submissions: %s\n", fused ? "fused" : "separate");
+		return fused;
+	}();
+	if (fuse_fg_present && shown && !dumping && swapchain.Exists() && !swapchain.NeedsResize() && swapchain.ImageCount() > 0 &&
 	    !swapchain.SetHdr(generated->IsHdr())) {
 		const auto acquire_status = swapchain.AcquireNextImage(present_scheduler);
 		if (acquire_status == Swapchain::Status::Success) {
@@ -1646,6 +1802,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 			const bool draw_system_overlay =
 			    (overlay_visual.active || PerformanceOverlayEnabled()) && swapchain.PrepareSystemOverlay();
 			swapchain.RecordPresentCommands(command, layers[0].frame, layers[1], draw_system_overlay);
+			NativeGpu::ShadowYieldGfxRing();
 			const uint64_t tick = swapchain.Submit(present_scheduler);
 			fg->Submitted(tick);
 			real.present_tick = std::max(real.present_tick, tick);
@@ -1654,10 +1811,11 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 					layer.frame->present_tick = tick;
 				}
 			}
-			const auto present_status = swapchain.Present();
+			const auto present_status = swapchain.Present(layers[0].frame);
 			if (present_status == Swapchain::Status::Success) {
 				presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 				window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+				PerformanceOverlayRecordDisplayPresent(true);
 			} else {
 				RecoverSwapchain(present_status);
 				Present();
@@ -1695,7 +1853,7 @@ bool Presenter::Impl::TryFrameGen(Frame& real) {
 		if (generated != nullptr) {
 			frames.Release(generated);
 		}
-		fg_repeat = true; // (the caller presents `real` now; the next tick shows it again)
+		fg_repeat = NativeUpscaler::FrameGenActive(); // Do not insert a repeat after FG has stopped or paused.
 		return false;
 	}
 	auto& main = layers[0];

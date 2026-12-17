@@ -20,6 +20,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -75,8 +76,118 @@ static KYTY_SYSV_ABI void exit(int code) {
 	::exit(code);
 }
 
+// The guest abort diagnostics ask for every byte they look at whether it is readable. Graphics::HostMemoryIsReadable
+// reads /proc/self/maps from the start each time, and in a title with hundreds of thousands of mappings that made
+// abort() spend about 90 s before the title exited, the picture frozen (Silent Hill: The Short Message's chapter
+// select, 2026-12-16). AbortMemory reads the file once per abort and answers from that copy.
+class AbortMemory {
+public:
+	AbortMemory() {
+#if defined(__linux__)
+		FILE* f = std::fopen("/proc/self/maps", "r");
+		if (f == nullptr) {
+			return;
+		}
+		char line[512];
+		while (std::fgets(line, sizeof(line), f) != nullptr) {
+			unsigned long long begin = 0;
+			unsigned long long end   = 0;
+			char               perms[8] {};
+			if (std::sscanf(line, "%llx-%llx %7s", &begin, &end, perms) != 3 || perms[0] != 'r') {
+				continue;
+			}
+			if (!m_ranges.empty() && m_ranges.back().second == begin) {
+				m_ranges.back().second = end;
+			} else {
+				m_ranges.emplace_back(begin, end);
+			}
+		}
+		std::fclose(f);
+		m_loaded = true;
+#endif
+	}
+	// Bytes readable from addr on, at most max.
+	[[nodiscard]] uint64_t ReadableFrom(uint64_t addr, uint64_t max) const {
+		if (!m_loaded) {
+			uint64_t size = 0;
+			Graphics::HostMemoryQueryReadable(addr, max, size);
+			return std::min(size, max);
+		}
+		auto it = std::upper_bound(m_ranges.begin(), m_ranges.end(), addr,
+		                           [](uint64_t a, const std::pair<uint64_t, uint64_t>& r) { return a < r.first; });
+		if (it == m_ranges.begin()) {
+			return 0;
+		}
+		--it;
+		return addr < it->second ? std::min(it->second - addr, max) : 0;
+	}
+	[[nodiscard]] bool Readable(uint64_t addr) const { return ReadableFrom(addr, 1) == 1; }
+
+private:
+	std::vector<std::pair<uint64_t, uint64_t>> m_ranges; // sorted, adjacent readable mappings merged
+	bool                                       m_loaded = false;
+};
+static const AbortMemory* g_abort_memory = nullptr;
+
+static bool AbortReadable(uint64_t addr) {
+	return g_abort_memory != nullptr ? g_abort_memory->Readable(addr) : Graphics::HostMemoryIsReadable(addr);
+}
+
+// Text the title left on its stack before abort(): engines put their fatal message there (Unreal's
+// "LowLevelFatalError ... Ran out of memory ..." in UTF-16). Runs of at least 16 printable characters, as ASCII or
+// as UTF-16 of ASCII, in the 32 KiB above the abort frame; at most 8 runs of 240 characters, printed on stderr.
+static void PrintAbortStackText(const AbortMemory& memory, uint64_t rsp) {
+	const uint64_t size = memory.ReadableFrom(rsp, 32 * 1024);
+	if (size == 0) {
+		return;
+	}
+	const auto* p       = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsp));
+	int         printed = 0;
+	auto        is_text = [](uint32_t c) { return (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t'; };
+	auto        emit    = [&](const std::string& text, const char* kind) {
+        std::string t = text;
+        std::replace(t.begin(), t.end(), '\n', ' ');
+        std::replace(t.begin(), t.end(), '\t', ' ');
+        while (!t.empty() && t.back() == ' ') {
+            t.pop_back();
+        }
+        if (t.size() >= 16) {
+            std::fprintf(stderr, "Guest abort: %s text on the title's stack: \"%.240s\"\n", kind, t.c_str());
+            printed++;
+        }
+	};
+	for (uint64_t i = 0; i + 1 < size && printed < 8;) {
+		// UTF-16 of ASCII: a printable byte followed by a zero byte, at an even offset.
+		if (i % 2 == 0 && is_text(p[i]) && p[i + 1] == 0) {
+			std::string t;
+			uint64_t    j = i;
+			for (; j + 1 < size && is_text(p[j]) && p[j + 1] == 0 && t.size() < 240; j += 2) {
+				t.push_back(static_cast<char>(p[j]));
+			}
+			if (t.size() >= 16) {
+				emit(t, "UTF-16");
+				i = j;
+				continue;
+			}
+		}
+		if (is_text(p[i])) {
+			std::string t;
+			uint64_t    j = i;
+			for (; j < size && is_text(p[j]) && t.size() < 240; j++) {
+				t.push_back(static_cast<char>(p[j]));
+			}
+			if (t.size() >= 16) {
+				emit(t, "ASCII");
+			}
+			i = j > i ? j : i + 1;
+			continue;
+		}
+		i++;
+	}
+}
+
 static void PrintAbortStringCandidate(const char* name, uint64_t addr) {
-	if (!Graphics::HostMemoryIsReadable(addr)) {
+	if (!AbortReadable(addr)) {
 		return;
 	}
 
@@ -84,7 +195,7 @@ static void PrintAbortStringCandidate(const char* name, uint64_t addr) {
 	char        buf[257] {};
 	size_t      len = 0;
 
-	for (; len < sizeof(buf) - 1 && Graphics::HostMemoryIsReadable(addr + len); len++) {
+	for (; len < sizeof(buf) - 1 && AbortReadable(addr + len); len++) {
 		const auto c = static_cast<unsigned char>(ptr[len]);
 		if (c == 0) {
 			break;
@@ -101,7 +212,7 @@ static void PrintAbortStringCandidate(const char* name, uint64_t addr) {
 }
 
 static void PrintAbortWideStringCandidate(const char* name, uint64_t addr) {
-	if (!Graphics::HostMemoryIsReadable(addr)) {
+	if (!AbortReadable(addr)) {
 		return;
 	}
 
@@ -110,7 +221,7 @@ static void PrintAbortWideStringCandidate(const char* name, uint64_t addr) {
 	size_t      len = 0;
 
 	for (;
-	     len < sizeof(buf) - 1 && Graphics::HostMemoryIsReadable(addr + len * sizeof(uint16_t) + 1);
+	     len < sizeof(buf) - 1 && AbortReadable(addr + len * sizeof(uint16_t) + 1);
 	     len++) {
 		const auto c = ptr[len];
 		if (c == 0) {
@@ -129,14 +240,14 @@ static void PrintAbortWideStringCandidate(const char* name, uint64_t addr) {
 }
 
 static void PrintAbortBytesCandidate(const char* name, uint64_t addr) {
-	if (!Graphics::HostMemoryIsReadable(addr)) {
+	if (!AbortReadable(addr)) {
 		return;
 	}
 
 	uint8_t bytes[64] {};
 	size_t  len = 0;
 
-	for (; len < sizeof(bytes) && Graphics::HostMemoryIsReadable(addr + len); len++) {
+	for (; len < sizeof(bytes) && AbortReadable(addr + len); len++) {
 		bytes[len] = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr + len));
 	}
 
@@ -158,7 +269,7 @@ static void PrintAbortPointerCandidate(const char* name, uint64_t addr) {
 }
 
 static bool LooksLikeAbortPointer(uint64_t addr) {
-	return Graphics::HostMemoryIsReadable(addr) && addr >= 0x10000;
+	return AbortReadable(addr) && addr >= 0x10000;
 }
 
 static void PrintAbortPointerArrayCandidate(const char* name, uint64_t addr) {
@@ -168,7 +279,7 @@ static void PrintAbortPointerArrayCandidate(const char* name, uint64_t addr) {
 
 	for (int i = 0; i < 8; i++) {
 		const auto slot_addr = addr + static_cast<uint64_t>(i) * sizeof(uint64_t);
-		if (!Graphics::HostMemoryIsReadable(slot_addr)) {
+		if (!AbortReadable(slot_addr)) {
 			break;
 		}
 
@@ -196,6 +307,27 @@ static void PrintAbortPointerArrayCandidate(const char* name, uint64_t addr) {
 #endif
 
 	const auto ret = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+
+	// Always on stderr (the run log), whether or not Kyty's log is on: where the title aborted and what text it left
+	// on its stack. The detailed dump below goes to Kyty's log only, and is skipped when that log is off.
+	static const AbortMemory memory;
+	g_abort_memory = &memory;
+	{
+		auto*       linker  = Common::Singleton<Loader::RuntimeLinker>::Instance();
+		auto*       program = linker->FindProgramByAddr(ret);
+		std::string module  = program != nullptr ? Common::PathToString(program->file_name.filename()) : "?";
+		std::fprintf(stderr, "Guest abort: called from 0x%016" PRIx64 " (%s+0x%" PRIx64 "), thread %d\n", ret,
+		             module.c_str(), program != nullptr ? ret - program->base_vaddr : 0,
+		             Common::Thread::GetThreadIdUnique());
+		if (rsp != 0) {
+			PrintAbortStackText(memory, rsp);
+		}
+		std::fflush(stderr);
+	}
+	if (Log::IsSilent()) {
+		EXIT("Guest abort()\n");
+		std::abort();
+	}
 
 	LOGF("Guest abort diagnostics:\n"
 	     "\t return = 0x%016" PRIx64 "\n"
@@ -231,7 +363,7 @@ static void PrintAbortPointerArrayCandidate(const char* name, uint64_t addr) {
 		auto* linker = Common::Singleton<Loader::RuntimeLinker>::Instance();
 		for (int i = 0; i < 16; i++) {
 			const auto addr = rsp + static_cast<uint64_t>(i) * sizeof(uint64_t);
-			if (!Graphics::HostMemoryIsReadable(addr)) {
+			if (!AbortReadable(addr)) {
 				break;
 			}
 			const auto value   = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(addr));

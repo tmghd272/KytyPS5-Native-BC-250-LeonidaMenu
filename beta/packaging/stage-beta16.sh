@@ -29,9 +29,7 @@ for name in AppRun collect-report.py doctor.py import-upscalers.py prepare-runti
 done
 cp -a -- "$packaging/tributes/." "$app/tributes"
 cp -a -- "$packaging/"{THIRD-PARTY.md,LiberationSerif-OFL.txt} "$app/licenses/"
-mkdir -p "$app/docs/release"
-cp -a -- "$repo/README.md" "$app/"
-cp -a -- "$repo/docs/release/"{RELEASE-BUILD.md,SOURCE-PROVENANCE.md,RELEASE-NOTES.md,VALIDATION.md} "$app/docs/release/"
+cp -a -- "$repo/"{README.md,RELEASE-BUILD.md,SOURCE-PROVENANCE.md,RELEASE-NOTES.md,VALIDATION.md} "$app/"
 cp -a -- "$repo/tools/upscaler-scan/kyty_upscaler_scan/"{game.py,__main__.py} "$app/tools/upscaler-scan/kyty_upscaler_scan/"
 install -m 755 "$fast" "$app/emulator/elf/kyty_emulator_native"
 ln -f -- "$app/emulator/elf/kyty_emulator_native" "$app/emulator/elf/kyty_emulator_gta_vi"
