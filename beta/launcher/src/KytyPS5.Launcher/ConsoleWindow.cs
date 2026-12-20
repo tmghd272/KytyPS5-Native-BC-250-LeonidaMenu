@@ -16,7 +16,7 @@ internal sealed partial class ConsoleWindow : Window
     private readonly Preferences _preferences = Preferences.Load();
     private readonly Gamepad _pad = new();
     private readonly AudioEngine _audio = new();
-    private readonly DispatcherTimer _inputTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    private readonly DispatcherTimer _inputTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly Grid _scene = new();
     private readonly Image _backdrop = new() { Stretch = Stretch.UniformToFill };
     private readonly ContentControl _body = new();
@@ -219,10 +219,21 @@ internal sealed partial class ConsoleWindow : Window
 
     private async Task ReloadLibrary()
     {
+        // Where the person is in Settings, noted before the page is rebuilt so that a reload never throws them back to the main list.
+        var inSettings = _page == "settings" && _modal is null;
+        var settingsGame = _settingsGame; var settingsLevel = _settingsLevel;
+        var settingsGroup = inSettings && _category >= 0 && _category < _groups.Length ? _groups[_category].Id : null;
+        var focusedRow = FocusManager?.GetFocusedElement() as Button; var rowIndex = focusedRow is null ? -1 : _rows.IndexOf(focusedRow);
         _games = await Task.Run(() => Game.Scan(_preferences));
         UpscalerProfiles.ScanInBackground(_games); // games added or found: identify their upscaler interface
         _selected = Math.Max(0, _games.FindIndex(g => g.Path == _preferences.LastGame));
-        if (_page is "home" or "library" or "settings") OpenPage(_page);
+        if (_page == "settings" && _modal is null && settingsGroup is not null)
+        {
+            var game = settingsGame is null ? null : _games.FirstOrDefault(g => g.Path == settingsGame.Path) ?? settingsGame;
+            ShowSettings(game, settingsLevel == 1 ? settingsGroup : null, keepCategory: true);
+            if (settingsLevel == 1 && _rows.Count > 0) Focus(_rows[Math.Clamp(rowIndex, 0, _rows.Count - 1)]);
+        }
+        else if (_page is "home" or "library" or "settings") OpenPage(_page);
         await UpdateArtwork();
     }
 
@@ -427,7 +438,9 @@ internal sealed partial class ConsoleWindow : Window
     {
         var now = Environment.TickCount64;
         if (!_keysHeld.TryGetValue(key, out var held)) { _keysHeld[key] = (now, now); return true; }
-        if (!directional || now - held.Start < 500 || now - held.Last < 170) return false;
+        var vertical = key is Key.Up or Key.Down; // these speed up the longer they are held; Left and Right stay at one speed
+        var gap      = !vertical ? 85 : now - held.Start > 800 ? 50 : 75;
+        if (!directional || now - held.Start < 350 || now - held.Last < gap) return false;
         _keysHeld[key] = (held.Start, now); return true;
     }
 
@@ -694,10 +707,9 @@ internal sealed partial class ConsoleWindow : Window
     private void PlayMusic()
     {
         if (_gameProcess is not null || _launching || _closing) return;
-        var source = MusicLibrary.Resolve(_preferences.Audio);
         var preview = !_preferences.GameMusicOff && Selected is { } game ? System.IO.Path.Combine(game.Folder, "sce_sys", "snd0.at9") : null;
         var usePreview = preview is not null && File.Exists(preview);
         _audio.Configure(_preferences.Audio, _preferences.GameMusicVolume / 100f, usePreview);
-        if (_preferences.Audio.MusicEnabled) _ = _audio.SelectMusicAsync(usePreview ? preview : source);
+        _ = _audio.SelectMusicAsync(usePreview ? preview : null);
     }
 }

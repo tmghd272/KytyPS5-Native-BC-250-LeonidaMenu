@@ -16,6 +16,7 @@
 
 #include "common/deviceThread.h"
 #include "common/threads.h"
+#include "kernel/diagRecorder.h"
 #include "kernel/memory.h"
 #include "kernel/syncOnAddress.h"
 #include "libs/agc.h"
@@ -7158,6 +7159,18 @@ private:
 		}
 #if KYTY_GEM_BACKING_SUPPORTED
 		m_gem = LibKernel::Memory::GetGemBacking();
+		Libs::LibKernel::Diag::ReadProbe() = [](uint64_t a, void* dst, uint64_t n) -> uint64_t {
+			const GemBacking* g = LibKernel::Memory::GetGemBacking();
+			return g != nullptr ? g->TryReadGuest(a, dst, n) : 0;
+		};
+		Libs::LibKernel::Diag::WriteProbe() = [](uint64_t a, const void* src, uint64_t n) -> uint64_t {
+			GemBacking* g = LibKernel::Memory::GetGemBacking();
+			return g != nullptr ? g->TryWriteGuest(a, src, n) : 0;
+		};
+		Libs::LibKernel::Diag::MappedProbe() = [](uint64_t a) {
+			const GemBacking* g = LibKernel::Memory::GetGemBacking();
+			return g == nullptr || g->IsGpuMapped(a);
+		};
 		if (m_gem == nullptr) {
 			std::fprintf(stderr, "native shadow: GEM backing unavailable; staying off.\n");
 			return;
@@ -11765,6 +11778,7 @@ void ShadowOnFlip(uint64_t address, uint64_t size, uint32_t width, uint32_t heig
                   uint32_t bytes_per_pixel, uint32_t pixel_format, uint32_t tile_mode, uint32_t flip_ctx,
                   const std::function<uint32_t(uint64_t, uint64_t)>& download_region) {
 	NativePassCapture::NoteFlip(6); // (every displayed flip, whatever path requested it)
+	Libs::LibKernel::Diag::NoteFlip();
 	static std::atomic<uint64_t> flips {0};
 	const uint64_t               n    = flips.fetch_add(1, std::memory_order_relaxed);
 	SubmitTrace::Instance().Flip();

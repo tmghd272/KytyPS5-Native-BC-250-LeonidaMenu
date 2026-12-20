@@ -15,6 +15,7 @@ internal sealed class Gamepad : IDisposable
     private uint _previous;
     private long _scanAt;
     private readonly Dictionary<PadAction, long> _repeats = [];
+    private readonly Dictionary<PadAction, long> _holdStart = [];
     private bool _stickLeft, _stickRight, _stickUp, _stickDown;
     public bool Connected { get; private set; }
     private int _type;
@@ -57,7 +58,7 @@ internal sealed class Gamepad : IDisposable
         SDL_FlushEvents(0, 0xFFFF);
         if (_pad != IntPtr.Zero && SDL_GameControllerGetAttached(_pad) == 0)
         {
-            SDL_GameControllerClose(_pad); _pad = IntPtr.Zero; _previous = 0; _repeats.Clear();
+            SDL_GameControllerClose(_pad); _pad = IntPtr.Zero; _previous = 0; _repeats.Clear(); _holdStart.Clear();
         }
         var now = Environment.TickCount64;
         if (_pad == IntPtr.Zero && now >= _scanAt)
@@ -99,15 +100,18 @@ internal sealed class Gamepad : IDisposable
         foreach (var (bit, action) in mapping)
         {
             var held = (buttons & (1u << bit)) != 0;
-            if (!active || !held) { _repeats.Remove(action); continue; }
+            if (!active || !held) { _repeats.Remove(action); _holdStart.Remove(action); continue; }
+            var vertical = action is PadAction.Up or PadAction.Down;
             if ((_previous & (1u << bit)) == 0)
             {
-                result.Add(action); _repeats[action] = now + 500;
+                result.Add(action); _holdStart[action] = now; _repeats[action] = now + 350;
             }
             else if (action is PadAction.Up or PadAction.Down or PadAction.Left or PadAction.Right &&
                 _repeats.TryGetValue(action, out var at) && now >= at)
             {
-                result.Add(action); _repeats[action] = now + 170;
+                // A held direction speeds up the longer it is held, as on the console. Left and Right adjust values, so they stay at one speed.
+                var gap = !vertical ? 85 : _holdStart.TryGetValue(action, out var since) && now - since > 800 ? 50 : 75;
+                result.Add(action); _repeats[action] = now + gap;
             }
         }
         // Start on its own is the console's Options button; with Select it is the Control centre chord above.

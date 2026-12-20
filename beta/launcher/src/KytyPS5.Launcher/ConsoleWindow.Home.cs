@@ -375,10 +375,6 @@ internal sealed partial class ConsoleWindow
                 summary.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = trophySummary.Percentage, Height = 3, MinHeight = 3, ShowProgressText = false, Classes = { "plain" } });
                 cards.Add((summary, () => ShowTrophies(game)));
             }
-            var frameGeneration = FrameGenerationSummary(values);
-            cards.Add((CardText("Upscaling", ChoiceLabel("upscaler", values["upscaler"]) + "  ·  " + ChoiceLabel("upscale_preset", values["upscale_preset"])), () => ShowSettings(game, "Upscaling")));
-            cards.Add((CardText("Frame generation", frameGeneration.Detail), () => ShowSettings(game, frameGeneration.Group)));
-            cards.Add((CardText("Screen & video", values["resolution"] + "  ·  " + values["vblank"] + " Hz"), () => ShowSettings(game, "Display")));
             var quick = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 22 };
             foreach (var (content, open) in cards)
             {

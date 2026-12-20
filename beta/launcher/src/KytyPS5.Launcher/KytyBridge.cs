@@ -26,7 +26,7 @@ internal static class KytyBridge
     private static string DirectoryRoot => Environment.GetEnvironmentVariable("KYTYPS5_PROFILE_ROOT") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "kyty-sharp-frontend");
     public static IReadOnlyList<Option> Options { get; } = new List<Option>
     {
-        new("resolution", "Rendering resolution", "Display", "2560x1440", ["1920x1080","2560x1440","3840x2160","1280x720"]),
+        new("resolution", "Output resolution", "Display", "2560x1440", ["1920x1080","2560x1440","3840x2160","1280x720"]),
         new("fullscreen", "Borderless fullscreen", "Display", "1", ["1","0"], Boolean:true),
         new("hdr", "HDR10 when available", "Display", "auto", ["auto","1","0"]),
         new("present", "Vulkan present mode", "Display", "Fifo", ["Fifo","Mailbox","Immediate"], "--present-mode"),
@@ -65,16 +65,20 @@ internal static class KytyBridge
         new("KYTY_LOD_STATS_MODE", "LOD stats mode", "GPU / Synchronization", "auto", ["auto","banks"]),
         new("KYTY_NATIVE_GPU_SKIP_PS", "Skip Demon's Souls HDR pass (version-specific)", "GPU / Synchronization", "off", ["off","0x208a7ca00","0x208a8e100"]),
         new("KYTY_DEMONS_SCREAM_ASSERT_RECOVERY", "Demon's Souls experimental assert recovery", "GPU / Synchronization", "0", ["0","1"]),
-        new("fg_mode", "Lossless Scaling FG (Off / 2x / Adaptive 60 FPS)", "Frame Generation", "off", ["off","fixed","adaptive"]),
+        new("fg_mode", "Lossless Scaling frame generation", "Frame Generation", "off", ["off","fixed","adaptive"]),
         // Native upscaler build: titles whose upscaler interface kyty-upscaler-scan identified (UpscalerProfiles);
         // the runtime selector checks the game's profile, other titles ignore these and keep their own upscaler.
         // "auto": HLX FSR 4 once Kyty has verified the live inputs; frame generation when the title runs below 50 FPS.
         new("upscaler", "Upscaler", "Upscaling", "auto", ["auto","game","hlx_fsr4","hlx_dlss_e"]),
-        new("upscale_output", "Upscaled output resolution", "Upscaling", "display", ["display","3840x2160","3200x1800","2560x1440","1920x1080"]),
-        new("upscale_preset", "Render resolution preset", "Upscaling", "dynamic",
+        new("upscale_output", "HLX output resolution", "Upscaling", "display", ["display","3840x2160","3200x1800","2560x1440","1920x1080"]),
+        new("upscale_preset", "HLX render resolution", "Upscaling", "dynamic",
             ["dynamic","dlaa","ultra_quality","quality","balanced","performance","ultra_performance"]),
         // Kyty's own frame generation (FSR 3.1 interpolation in the presenter, from the game's depth and motion vectors).
-        new("framegen", "Native frame generation", "Upscaling", "auto", ["auto","off","fsr3"]),
+        new("framegen", "Native frame generation", "Upscaling", "auto", ["auto","off","fsr3","fsr3_dynamic"]),
+        // Native frame generation size and the game-upscaler route (GTA VI): the interpolation height, and the HUD-less
+        // capture that frame generation needs when the title's own upscaler stays in charge.
+        new("fg_quality", "Frame generation quality", "Upscaling", "auto", ["auto","2160","1440"]),
+        new("fg_game_upscaler", "Frame generation with the game's own upscaler", "Upscaling", "0", ["0","1"], Boolean:true),
 
         new("KYTY_BC250_CPU_AFFINITY", "Host CPU affinity", "CPU / Controller", "auto", ["auto","0-3","4-7","0-7"]),
         new("KYTY_BC250_CPU_NICE", "Host CPU nice", "CPU / Controller", "0", ["0","5","10"]),
@@ -709,12 +713,21 @@ internal static class KytyBridge
             if (hlxOutput.Length > 0) env["KYTY_UPSCALE_OUTPUT"] = hlxOutput;
         }
         var framegen = Value("framegen");
-        if (framegen is "fsr3" or "auto")
+        if (framegen is "fsr3" or "fsr3_dynamic" or "auto")
         {
             env["KYTY_NATIVE_UPSCALER_BUILD"] = "1";
             env.TryAdd("KYTY_UPSCALER", kind);
             env.TryAdd("KYTY_UPSCALE_PRESET", preset.Length > 0 ? preset : "dynamic");
             env["KYTY_FRAMEGEN"] = framegen;
+            var fgQuality = Value("fg_quality");
+            if (fgQuality is "2160" or "1440") env["KYTY_FRAMEGEN_LIVE_LINES"] = fgQuality;
+            // With the game's own upscaler the generator takes its HUD-less frame from the title's TAA pass; the
+            // guest memory fallback keeps that read from failing while the game streams.
+            if (kind == "game" && Value("fg_game_upscaler") == "1")
+            {
+                env["KYTY_FRAMEGEN_NATIVE_TAA_HUDLESS"] = "1";
+                env["KYTY_UPSCALER_PROCMEM"] = "1";
+            }
         }
         else if (env.ContainsKey("KYTY_NATIVE_UPSCALER_BUILD"))
         {

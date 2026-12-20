@@ -10,6 +10,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
+#include "kernel/diagRecorder.h"
 #include "kernel/eventQueue.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -2762,6 +2763,7 @@ static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_pat
 // Reads straight into guest memory; a destination the kernel cannot write (EFAULT: a page Kyty keeps protected) goes
 // through a buffer, so the copy takes the fault the way a CPU store does.
 static void PreadToGuest(int fd, uint64_t file_offset, uint64_t destination, uint64_t size, uint64_t* bytes_read) {
+	Libs::LibKernel::Diag::ReadScope diag_read(size);
 	static thread_local std::vector<uint8_t> buffer;
 	while (*bytes_read < size) {
 		const uint64_t left = size - *bytes_read;

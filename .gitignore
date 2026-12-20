@@ -20,3 +20,7 @@ LeonidaLoader_*.elf
 beta/launcher/.packages/
 beta/launcher/artifacts/
 launcher-publish/
+artifacts/
+watch_*
+*.orig
+*.rej

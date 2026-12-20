@@ -54,7 +54,7 @@ internal sealed partial class ConsoleWindow
         _ => group,
     };
 
-    private static readonly string[] UpscalingOptions = ["upscaler", "upscale_preset", "upscale_output", "framegen", "fg_mode"];
+    private static readonly string[] UpscalingOptions = ["upscaler", "upscale_preset", "upscale_output", "framegen", "fg_quality", "fg_game_upscaler", "fg_mode"];
 
     private void AddSection(StackPanel content, string title, params string[] ids)
     {
@@ -186,12 +186,15 @@ internal sealed partial class ConsoleWindow
     private void ScrollSettingsTo(Button row)
     {
         var scroll = _settingsLevel == 0 ? _settingsList : _settingsContent.Content as ScrollViewer;
-        if (scroll is null || scroll.Content is not Control content || scroll.Viewport.Height <= 0) return;
+        if (scroll is null || scroll.Content is not Control content) return;
+        // Right after a page is built it has not been measured yet: try again once the layout exists, so the first focus still scrolls.
+        if (scroll.Viewport.Height <= 0) { Avalonia.Threading.Dispatcher.UIThread.Post(() => { if (row.IsFocused) ScrollSettingsTo(row); }, Avalonia.Threading.DispatcherPriority.Loaded); return; }
         var local = row.TranslatePoint(new Point(0, 0), content)?.Y;
         if (local is null) return;
         var top = local.Value + content.Margin.Top;
         var height = row.Bounds.Height; var offset = scroll.Offset.Y;
-        const double bandTop = 200, bandBottom = 830;
+        // The footer (hints and the page subtitle) covers the bottom of the screen, so a row counts as visible only above it.
+        const double bandTop = 200; var bandBottom = Math.Min(780, scroll.Viewport.Height - 110);
         var target = offset;
         if (top - offset < bandTop) target = top - bandTop;
         else if (top + height - offset > bandBottom) target = top + height - bandBottom;
@@ -229,7 +232,7 @@ internal sealed partial class ConsoleWindow
         ? _subs.Count > 0 ? _subs[Math.Clamp(_section, 0, _subs.Count - 1)] : _scopeButton
         : _categories[_category];
 
-    private void ShowSettings(Game? game, string? group = null)
+    private void ShowSettings(Game? game, string? group = null, bool keepCategory = false)
     {
         if (HasUnsaved && _modal is null && ScopeOf(game) != _pendingScope)
         {
@@ -240,7 +243,8 @@ internal sealed partial class ConsoleWindow
         _settingsContent = new();
         _saveStatus = Text("", 16, "#9AA1AD");
         _page = "settings"; _settingsGame = game; _backdrop.Opacity = .12;
-        if (group is not null) _category = Math.Max(0, Array.FindIndex(_groups, g => g.Id == CanonicalGroup(group)));
+        // Opening the list always starts at the top; the last used category is not remembered.
+        _category = group is null ? (keepCategory ? _category : 0) : Math.Max(0, Array.FindIndex(_groups, g => g.Id == CanonicalGroup(group)));
         _settingsLevel = group is null ? 0 : 1; _section = 0; _subsPage = -1;
         _profileInspection = null; _developerCategory = null; _developerSearch = "";
         _values = LoadValues();
@@ -368,7 +372,11 @@ internal sealed partial class ConsoleWindow
         // Some settings rebuild the page when they change. An edit in progress carries over to the same row of the new page.
         var editIndex = _editRow is null ? -1 : _rows.IndexOf(_editRow);
         var samePage  = Math.Clamp(index, 0, _groups.Length - 1) == _category;
+        // The rebuilt page starts at the top. Keep where it was, or every change would flash the list from the top back down.
+        double? keepOffset = samePage && _settingsLevel == 1 && _settingsContent.Content is ScrollViewer before && before.Offset.Y > 0 ? before.Offset.Y : null;
+        _settingsScrollTimer?.Stop();
         BuildCategory(index);
+        if (keepOffset is { } keep && _settingsContent.Content is ScrollViewer after) KeepScrollOffset(after, keep);
         ShowUnsavedStatus();
         if (editIndex >= 0 && samePage && editIndex < _rows.Count && _adjust.ContainsKey(_rows[editIndex]))
         {
@@ -378,6 +386,18 @@ internal sealed partial class ConsoleWindow
     }
 
     private (string Title, Action<StackPanel> Build) Section(string title, Action<StackPanel> build) => (title, build);
+
+    /// <summary>Puts a freshly built page back at its old scroll position as soon as it has been laid out.</summary>
+    private static void KeepScrollOffset(ScrollViewer scroll, double offset)
+    {
+        void Restore(object? sender, EventArgs e)
+        {
+            if (scroll.Viewport.Height <= 0 || scroll.Extent.Height <= 0) return;
+            scroll.LayoutUpdated -= Restore;
+            scroll.Offset = new Vector(0, Math.Clamp(offset, 0, Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height)));
+        }
+        scroll.LayoutUpdated += Restore;
+    }
 
     /// <summary>The entries of a page's left-hand list. A page with a single entry shows no list.</summary>
     private (string Title, Action<StackPanel> Build)[] SectionsOf(string id)
@@ -414,7 +434,7 @@ internal sealed partial class ConsoleWindow
                     }
                 })];
             case "Audio":
-                return [Section("Dashboard Audio", AddAudioSettings),
+                return [Section("Interface Sounds", AddAudioSettings),
                         Section("Controller", c => AddOptions(c, ["mic", "volume", "vibration", "lightbar", "keyboard", "keymap"]))];
             case "Network":
                 return [Section("Network", c => AddOptions(c, ["network"]))];
@@ -660,7 +680,7 @@ internal sealed partial class ConsoleWindow
     {
         if (!HasUnsaved || _modal is not null) { proceed(); return; }
         var count = UnsavedCount();
-        var stack = BeginModal("Unsaved Changes", "You have unsaved changes. Save them before leaving?");
+        var stack = BeginDialog("Unsaved Changes", "You have unsaved changes. Save them before leaving?");
         ModalButtons(stack, ("Keep Editing", CloseModal),
             ("Discard", () => { CloseModal(); DiscardPending(); proceed(); }),
             ("Save", () => { CloseModal(); if (SavePending()) proceed(); }));
@@ -780,6 +800,7 @@ internal sealed partial class ConsoleWindow
             });
         }
 
+        Action refreshActions = () => { }; // set once the action rows below exist
         foreach (var category in profile.Categories)
         {
             var catSettings = profile.Settings.Where(s => s.Category == category).ToList();
@@ -851,9 +872,27 @@ internal sealed partial class ConsoleWindow
                         _audio.Sounds.Request(def.Kind == GraphicsControlKind.Toggle
                             ? (next >= 0.5 ? UiSound.Enable : UiSound.Disable)
                             : UiSound.Confirm);
-                        var idxFocus = _rows.IndexOf(row);
-                        SetCategory(_category);
-                        Focus(_rows.ElementAtOrDefault(idxFocus));
+                        if (def.ApplyMode == GraphicsApplyMode.Live && !(profile.TitleId == "PPSA26344" && def.Id == "ladder_preset"))
+                        {
+                            // A live setting changes nothing else on the page: refresh this row and the action rows where they are,
+                            // so the list does not rebuild (and flash) on every change.
+                            var changed = _gfxDraft.TryGetValue(def.Id, out var newVal);
+                            var fresh = BuildGraphicsSettingRow(def, changed, newVal, verifiedOriginal, st, conflictReason);
+                            _rows.Remove(fresh);
+                            if (fresh.Content is Grid freshGrid)
+                            {
+                                fresh.Content = null;
+                                row.Content = freshGrid;
+                                row.Tag = fresh.Tag;
+                            }
+                            refreshActions();
+                        }
+                        else
+                        {
+                            var idxFocus = _rows.IndexOf(row);
+                            SetCategory(_category);
+                            Focus(_rows.ElementAtOrDefault(idxFocus));
+                        }
                     }
                     _adjust[row] = Step;
                     row.Click += (_, _) => Step(1);
@@ -884,7 +923,7 @@ internal sealed partial class ConsoleWindow
                     ? "✓  Applied — restart-required settings take effect on the next game launch."
                     : "✓  Applied — shared with the in-game PS menu.";
                 _audio.Sounds.Request(UiSound.Confirm);
-                var idx = _rows.IndexOf(applyRow); SetCategory(_category); Focus(_rows.ElementAtOrDefault(idx));
+                refreshActions();
             }
             catch (Exception e) { Message("Could not apply graphics settings", e.Message); }
         };
@@ -900,7 +939,7 @@ internal sealed partial class ConsoleWindow
                 _gfxDirty = false;
                 _saveStatus.Text = "✓  Saved custom graphics configuration (shared with PS menu).";
                 _audio.Sounds.Request(UiSound.Confirm);
-                var idx = _rows.IndexOf(saveRow); SetCategory(_category); Focus(_rows.ElementAtOrDefault(idx));
+                refreshActions();
             }
             catch (Exception e) { Message("Could not save graphics configuration", e.Message); }
         };
@@ -947,6 +986,14 @@ internal sealed partial class ConsoleWindow
             }
         };
         content.Children.Add(recoverRow);
+
+        refreshActions = () =>
+        {
+            UpdateRowValue(applyRow, _gfxDirty ? "Apply pending" : "Up to date");
+            UpdateRowValue(saveRow, _gfxDraft.Count > 0 ? $"{_gfxDraft.Count} override(s)" : "Default");
+            UpdateRowValue(restoreRow, _gfxDraft.Count > 0 ? "Restore originals" : "Using defaults");
+            UpdateRowValue(recoverRow, File.Exists(GameGraphicsSettings.LastWorkingPath(configPath)) ? "Available" : "None yet");
+        };
     }
 
     private Button BuildGraphicsSettingRow(
@@ -1280,7 +1327,7 @@ internal sealed partial class ConsoleWindow
         Choice("Settings button prompts", () => SettingsPrompts ? "On" : "Off", _ => SetSettingsPrompts(!SettingsPrompts),
             "Shows the controller or keyboard buttons along the bottom of the Settings screens.");
         Choice("Game menu music", () => _preferences.GameMusicOff ? "Off" : "On", _ => { _preferences.GameMusicOff = !_preferences.GameMusicOff; PlayMusic(); },
-            "Plays the selected game's own menu music. Games without it use the dashboard theme.");
+            "Plays the selected game's own menu music. Games without it play no music.");
         Choice("Game menu music volume", () => _preferences.GameMusicVolume + "%",
             direction => { _preferences.GameMusicVolume = Math.Clamp(_preferences.GameMusicVolume + direction * 5, 0, 100); PlayMusic(); },
             "100% is the level the PlayStation 5 plays it at.");
@@ -1460,6 +1507,9 @@ internal sealed partial class ConsoleWindow
         ("upscale_output", "display") => "Use screen resolution",
         ("upscale_output", "3200x1800") => "3200 × 1800  ·  HLX, shown at 4K", ("upscale_output", "2560x1440") => "2560 × 1440  ·  HLX, shown at 4K",
         ("framegen", "off") => "Off", ("framegen", "fsr3") => "FSR 3  ·  2×", ("framegen", "auto") => "Automatic  ·  FSR 3 2× when supported",
+        ("framegen", "fsr3_dynamic") => "FSR 3  ·  match refresh rate",
+        ("fg_quality", "auto") => "Automatic  ·  follows the game's output", ("fg_quality", "2160") => "2160 lines",
+        ("fg_quality", "1440") => "1440 lines  ·  less memory",
         ("fg_mode", "off") => "Off", ("fg_mode", "fixed") => "Fixed 2×", ("fg_mode", "adaptive") => "Adaptive 60 FPS",
         ("archive_reader", "fast") => "Parallel (Zstd / KYL4)", ("archive_reader", "compatibility") => "Compatibility (serial)",
         ("zswap_shrinker", "auto") => "Auto", ("zswap_shrinker", "enabled") => "Enabled", ("zswap_shrinker", "disabled") => "Disabled",
@@ -1479,10 +1529,18 @@ internal sealed partial class ConsoleWindow
 
     private static string Describe(string id) => id switch
     {
-        "upscaler" => "Automatic uses HLX / FSR 4 in place of the game's own upscaler once Kyty has confirmed the game supports it, and leaves other games alone. You can also force the game's own upscaler or one of the HLX options. Choose it here, not during play: switching upscalers mid-game can crash the system on the BC-250 when memory is tight.",
-        "framegen" => "FSR 3.1 adds a generated frame between real frames using the game's depth and motion. Automatic enables it below 50 real FPS. It pauses when shared memory is low. Switch it in game from the Upscaling tab of the in-game menu.",
-        "upscale_preset" => "Native renders at output resolution. Higher ratios reduce internal resolution. Ratios are relative to the output resolution. Changes apply at the next game launch.",
-        "upscale_output" => "Overrides the screen resolution when set explicitly. 1800p / 1440p: HLX upscales to that size (less GPU time and memory) and the result is scaled to the game's 4K; the game's FSR3 stays at 4K.",
+        "resolution" => "Window and display size. Does not change the resolution the game renders at. Applies at next launch.",
+        "present" => "Fifo: v-sync, no tearing. Mailbox: shows the newest frame, no tearing, lower latency. Immediate: no sync, may tear.",
+        "vblank" => "Refresh rate the emulated console reports to the game. Independent of your monitor.",
+        "gpu" => "Which graphics adapter Kyty uses, by index. Leave at 0 unless the system has more than one GPU.",
+        "hdr" => "Outputs HDR10 when the display and desktop session support it. Automatic enables it only when available.",
+        "upscaler" => "Game default: the game's own upscaler. Automatic: HLX / FSR 4 where Kyty supports the game. Applies at next launch.",
+        "upscale_preset" => "Game render size relative to the output. Native: same size. Higher ratios render smaller. Needs an HLX upscaler; has no effect with Game default. Applies at next launch.",
+        "upscale_output" => "Output size for HLX upscaling. Needs an HLX upscaler. 1800p and 1440p use less GPU time and memory, then scale to 4K. Applies at next launch.",
+        "framegen" => "FSR 3.1 frame generation. 2×: one generated frame per real frame. Match refresh rate: generates frames only for display refreshes the game misses. Automatic: on below 50 real FPS. Pauses when memory is low.",
+        "fg_quality" => "Image height frame generation works at. Automatic matches the game's output. Lower uses less memory. Applies at next launch.",
+        "fg_game_upscaler" => "Allows frame generation with Upscaler set to Game default, using the game's own anti-aliasing pass. Applies at next launch.",
+        "fg_mode" => "Lossless Scaling frame generation, using your Steam copy. Fixed: 2× the frame rate. Adaptive: targets 60 FPS. Overrides native frame generation.",
         "archive_reader" => "Parallel loads game data faster by reading compressed blocks together. Compatibility reads one block at a time. Both handle Zstd and KYL4 archives.",
         "zswap_shrinker" => "Lets the system trim compressed swap memory while you play, which helps games that run short of memory. Auto turns it on for Ghost of Yotei and Demon's Souls and off for GTA VI, and reverts when the game closes. Needs a one-time setup: run AppRun --install-zswap-helper.",
         "KYTY_THREAD_LAYOUT" => "Keeps the game on cores 0 to 12 and Kyty's own threads on 13 to 15, the way the PS5 splits its CPU. Falls back automatically on CPUs without 16 cores.",
@@ -1498,7 +1556,6 @@ internal sealed partial class ConsoleWindow
         "keymap" => "One Control=Input mapping per line.",
         "patch" => "Only a JSON or PS Patch System XML patch matching this game's title ID and version is applied. Leave it empty to use the matching file in ~/.config/KytyPS5-Beta/patches. Choices are saved here or in-game for the next launch.",
         "volume" => "DualSense built-in speaker level.", "vibration" => "DualSense vibration strength.",
-        "fg_mode" => "Fixed doubles presentation FPS. Adaptive targets 60 FPS. Requires your Steam copy of Lossless Scaling and takes precedence over native frame generation.",
         _ => "",
     };
 }

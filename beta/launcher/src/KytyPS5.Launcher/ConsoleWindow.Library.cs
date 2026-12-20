@@ -434,6 +434,7 @@ internal sealed partial class ConsoleWindow
         var name = Text(game.Name, 36, weight: FontWeight.Light); name.HorizontalAlignment = HorizontalAlignment.Left; name.VerticalAlignment = VerticalAlignment.Top; name.Margin = new(524, 150, 0, 0);
         layer.Children.Add(name);
         var size = Text("Calculating…", 19, "#B5BCC8");
+        var values = KytyBridge.Load(game.TitleId, game.Path);
         var details = new (string Label, Control Value)[]
         {
             ("Title ID", Text(game.TitleId.Length > 0 ? game.TitleId : "-", 19, "#B5BCC8")),
@@ -441,11 +442,14 @@ internal sealed partial class ConsoleWindow
             ("Last update", Text(File.GetLastWriteTime(game.Path).ToString("d/MM/yyyy  h:mm tt", System.Globalization.CultureInfo.InvariantCulture), 19, "#B5BCC8")),
             ("Size", size),
             ("Installed in", Text(System.IO.Path.GetDirectoryName(game.Path) ?? game.Path, 19, "#B5BCC8")),
+            ("Upscaling", Text(ChoiceLabel("upscaler", values["upscaler"]) + "  ·  " + ChoiceLabel("upscale_preset", values["upscale_preset"]), 19, "#B5BCC8")),
+            ("Frame generation", Text(FrameGenerationSummary(values).Detail, 19, "#B5BCC8")),
+            ("Screen & video", Text(values["resolution"] + "  ·  " + values["vblank"] + " Hz", 19, "#B5BCC8")),
         };
         var list = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Width = 918, Margin = new(524, 236, 0, 0) };
         foreach (var (label, value) in details)
         {
-            var row = new Grid { ColumnDefinitions = new("*,Auto"), Height = 66 };
+            var row = new Grid { ColumnDefinitions = new("*,Auto"), Height = 60 };
             var left = Text(label, 21, weight: FontWeight.Light); left.VerticalAlignment = VerticalAlignment.Center;
             value.HorizontalAlignment = HorizontalAlignment.Right; value.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(value, 1); row.Children.Add(left); row.Children.Add(value);

@@ -183,7 +183,7 @@ uint64_t StallStampAddr(uint64_t id, unsigned which);
 enum class FrameGenMode : int { Off = 0, Fsr3 = 1, Fsr3Dynamic = 2, Count };
 // The title may run two frames ahead of the flip that shows one (with HLX's gate, further), and dynamic mode holds a
 // set from its flip until the generator has read it: 4 recycled a set still waiting for its flip every other frame.
-constexpr int kFgSets = 6;
+constexpr int kFgSets = 5;
 FrameGenMode FrameGen();
 bool         FgHasHudless();
 bool         FgRequiresHudless();
@@ -192,6 +192,8 @@ bool         FgRequiresHudless();
 // depth flags (Demon's Souls: inverted, infinite).
 uint32_t     FgDepthFlags();
 void         SetFrameGen(FrameGenMode m);
+// False for a mode this title's frame generation route cannot run (the GTA route only does the fixed 2x).
+bool         FrameGenModeSupported(FrameGenMode m);
 // Live frame generation from the PS menu (KYTY_FRAMEGEN_LIVE=1: the launcher's verified GTA VI live session only).
 // Available while Helix reconstructs and no live render / backend change is in flight; switching on allocates on demand
 // at the current render size, switching off stops FG work at once and retires its native buffers after the GPU drained.
@@ -252,6 +254,10 @@ struct FgFrame {
 // a HUD-less composite in the profile, its buffer allocated).
 bool FgHudlessWanted();
 bool FgHudlessShaderMatch(uint64_t shader);
+// The translator, for each draw (kind 0: its pixel shader and vertex count) and compute dispatch (kind 1): a shader in the
+// profile's keep_taa_shader_hashes (or KYTY_UPSCALER_KEEP_TAA_HASHES) keeps the title's TAA running for a moment.
+// KYTY_UPSCALER_KEEP_TAA_LOG=1 logs each distinct shader once, with a phase that rises each time $HOME/kyty-mark is touched.
+void NoteKeepTaaShader(uint64_t shader, uint32_t kind, uint32_t verts);
 // The translator, at a draw into a display buffer on the graphics ring, with the pixel shader's address and user data:
 // when it is the profile's UI composite, the dispatch saving this frame's HUD-less scene into `ib` (it writes the
 // compute SH registers kTouchedSh; the caller puts the title's back, after a barrier that writes GL2 back). True when

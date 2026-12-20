@@ -1,8 +1,11 @@
 #include "graphics/native_gpu/nativePm4.h"
 
+#include "kernel/diagRecorder.h"
+
 #include "diagnostics/criticalPath.h"
 #include "graphics/native_gpu/nativePassCapture.h"
 #include "graphics/native_gpu/nativeUpscaler.h"
+#include "graphics/native_gpu/userDrawSkip.h"
 #include "loader/gtaPssr.h"
 
 #include <ctime>
@@ -4705,7 +4708,180 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		}
 		NativePassCapture::Submit(p);
 	};
+	// KYTY_DIAG: the textures and buffers a draw or dispatch reads, for the draw census (diagRecorder.h). A T# or V#
+	// inline in user data, or in a descriptor table the user data points to (two levels deep). Each is kind<<56 | base
+	// address, kind 1 = texture, 2 = buffer.
+	auto diag_resources = [&](bool dispatch, std::vector<uint64_t>& out, bool pin = false) {
+		auto guest = [](uint64_t a) { return (a >= 0x100000000ull && a < 0x10000000000ull) || (a >= 0x080000000000ull && a < 0x088000000000ull); };
+		auto add   = [&](uint64_t kind, uint64_t a) {
+			if (pin) {
+				return;
+			}
+			// kind 3 and 4: the same, at an address the GPU has nothing mapped at (it reads zeros: the PRT net)
+			const auto probe = Libs::LibKernel::Diag::MappedProbe();
+			if (probe != nullptr && !probe(a)) {
+				kind += 2;
+			}
+			const uint64_t v = (kind << 56u) | a;
+			if (out.size() < 48 && std::find(out.begin(), out.end(), v) == out.end()) {
+				out.push_back(v);
+			}
+		};
+		// `at` is where the descriptor lives (0 for one held in the user data registers, which cannot be rewritten). In pin mode
+		// (KYTY_DIAG live texture pin) a descriptor whose base is on the pin list gets the listed base written back into the table.
+		auto tsharp = [&](const uint32_t* t, uint64_t at) {
+			const uint64_t base = (static_cast<uint64_t>(t[0]) | (static_cast<uint64_t>(t[1] & 0xffu) << 32u)) << 8u;
+			if ((t[3] >> 28u) >= 8u && ((t[1] >> 20u) & 0x1ffu) != 0 && ((t[3] >> 12u) & 0xfu) <= ((t[3] >> 16u) & 0xfu) && guest(base)) {
+				if (pin) {
+					if (const uint64_t to = Libs::LibKernel::Diag::LivePinTarget(base); to != 0) {
+						const auto write = Libs::LibKernel::Diag::WriteProbe();
+						Libs::LibKernel::Diag::LivePinNote(1);
+						if (at == 0) {
+							Libs::LibKernel::Diag::LivePinNote(2);
+						} else {
+							uint32_t nt[2] = {};
+							Libs::LibKernel::Diag::Detail::PinRewrite(t, to, nt);
+							if (write != nullptr && write(at, nt, sizeof(nt)) == sizeof(nt)) {
+								Libs::LibKernel::Diag::LivePinCount(1);
+							} else {
+								Libs::LibKernel::Diag::LivePinNote(3);
+							}
+						}
+					}
+				}
+				add(1, base);
+				return true;
+			}
+			return false;
+		};
+		auto vsharp = [&](const uint32_t* t) {
+			const uint64_t base = static_cast<uint64_t>(t[0]) | (static_cast<uint64_t>(t[1] & 0xffffu) << 32u);
+			if (guest(base) && ((t[1] >> 16u) & 0x3fffu) != 0 && t[2] != 0 && (t[3] >> 30u) == 0) {
+				add(2, base);
+				return true;
+			}
+			return false;
+		};
+		size_t tables    = 0;
+		bool   probe_log = false; // pin mode, first draws of the post pass: say what the scan sees
+		auto   scan_table = [&](uint64_t table, bool follow, std::vector<uint64_t>& next) {
+			if (tables >= 14) {
+				return;
+			}
+			tables++;
+			std::array<uint32_t, 256> d {};
+			const size_t              want = follow ? d.size() : 64;
+			// Through the GPU backing's alias first: it reads memory whatever the guest's own protection, which the plain
+			// CPU view (read_safe) does not for memory Kyty keeps protected (descriptor tables are often there).
+			size_t n = 0;
+			if (const auto probe = Libs::LibKernel::Diag::ReadProbe(); probe != nullptr) {
+				n = static_cast<size_t>(probe(table, d.data(), want * 4u) / 4u);
+			}
+			const size_t via_alias = n;
+			if (n == 0) {
+				n = read_safe(table, d.data(), want);
+			}
+			if (probe_log) {
+				std::fprintf(stderr, "diag PIN probe: table 0x%llx follow=%d read %zu dwords (%zu through the alias)", static_cast<unsigned long long>(table),
+				             follow ? 1 : 0, n, via_alias);
+				if (n >= 44) {
+					const uint32_t* t = &d[40];
+					const uint64_t  b = (static_cast<uint64_t>(t[0]) | (static_cast<uint64_t>(t[1] & 0xffu) << 32u)) << 8u;
+					std::fprintf(stderr, "; dw40..43 = %08x %08x %08x %08x base 0x%llx fmt %u checks: fmt %d type %d mips %d guest %d", t[0], t[1], t[2], t[3],
+					             static_cast<unsigned long long>(b), (t[1] >> 20u) & 0x1ffu, ((t[1] >> 20u) & 0x1ffu) != 0, (t[3] >> 28u) >= 8u,
+					             ((t[3] >> 12u) & 0xfu) <= ((t[3] >> 16u) & 0xfu), guest(b) ? 1 : 0);
+				}
+				std::fprintf(stderr, "\n");
+			}
+			for (size_t k = 0; k + 4 <= n;) {
+				if (k + 8 <= n && tsharp(&d[k], table + static_cast<uint64_t>(k) * 4u)) {
+					k += 8;
+				} else if (vsharp(&d[k])) {
+					k += 4;
+				} else {
+					k += 4;
+				}
+			}
+			for (size_t j = 0; follow && j + 1 < n && next.size() < 8; j++) {
+				const uint64_t p = static_cast<uint64_t>(d[j]) | (static_cast<uint64_t>(d[j + 1] & 0xffffu) << 32u);
+				if (guest(p) && (p & 3u) == 0) {
+					next.push_back(p);
+				}
+			}
+		};
+		auto stage = [&](uint32_t first, uint32_t count) {
+			uint32_t ud[32]   = {};
+			bool     have[32] = {};
+			for (uint32_t i = 0; i < count; i++) {
+				if (const uint32_t* v = sh.Find(first + i); v != nullptr) {
+					ud[i]   = *v;
+					have[i] = true;
+				}
+			}
+			std::vector<uint64_t> next;
+			if (pin && first == 0x00C) {
+				const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u);
+				if (Libs::LibKernel::Diag::LiveProbeTake(ps)) {
+					probe_log = true;
+					std::fprintf(stderr, "diag PIN probe: ps 0x%llx user data set: ud0 %d ud1 %d (%08x %08x)\n", static_cast<unsigned long long>(ps), have[0] ? 1 : 0,
+					             have[1] ? 1 : 0, ud[0], ud[1]);
+				}
+			}
+			for (uint32_t i = 0; i + 8 <= count; i++) {
+				if (have[i] && have[i + 7]) {
+					tsharp(&ud[i], 0);
+				}
+			}
+			for (uint32_t i = 0; i + 4 <= count; i++) {
+				if (have[i] && have[i + 3]) {
+					vsharp(&ud[i]);
+				}
+			}
+			for (uint32_t i = 0; i + 1 < count; i++) {
+				const uint64_t p = static_cast<uint64_t>(ud[i]) | (static_cast<uint64_t>(ud[i + 1] & 0xffffu) << 32u);
+				if (have[i] && have[i + 1] && guest(p) && (p & 3u) == 0) {
+					scan_table(p, true, next);
+				}
+			}
+			for (uint64_t p: next) {
+				scan_table(p, false, next);
+			}
+			probe_log = false;
+		};
+		if (dispatch) {
+			stage(0x240, 16);
+		} else {
+			stage(0x00C, 32); // PS
+			if (!pin) {
+				stage(0x04C, 32); // VS
+				stage(0x08C, 32); // GS
+			}
+		}
+	};
 	auto     log_draw      = [&](uint32_t op, uint32_t count, uint64_t indirect, bool dispatch) {
+		// KYTY_DIAG draw census: which shaders draw in which flip, and what the first draw of each reads (diagRecorder.h)
+		const uint64_t diag_shader = dispatch ? ((static_cast<uint64_t>(reg(sh, 0x20C)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20D) & 0xffu) << 40u))
+		                                      : ((static_cast<uint64_t>(reg(sh, 0x008)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009) & 0xffu) << 40u));
+		std::vector<uint64_t> diag_res;
+		std::vector<uint32_t> diag_fp;
+		if (Libs::LibKernel::Diag::LivePinActive() || (!dispatch && Libs::LibKernel::Diag::LiveProbeWants(diag_shader))) {
+			std::vector<uint64_t> unused;
+			Libs::LibKernel::Diag::LivePinNote(0);
+			diag_resources(dispatch, unused, true);
+		}
+		if (Libs::LibKernel::Diag::WantResources(diag_shader, dispatch)) {
+			diag_resources(dispatch, diag_res);
+			// What the first 256 bytes of each buffer held (zero dwords << 24 | hash): a buffer that reads as all zeros on
+			// some flips is data that never arrived. 255 = the memory could not be read.
+			for (const uint64_t r: diag_res) {
+				uint32_t fp = 255u << 24u;
+				if ((r >> 56u) == 2u) {
+					fp = Libs::LibKernel::Diag::Fingerprint(r & 0xffffffffffffull, read_safe);
+				}
+				diag_fp.push_back(fp);
+			}
+		}
+		Libs::LibKernel::Diag::NoteDraw(diag_shader, count, dispatch, diag_res.data(), static_cast<uint32_t>(diag_res.size()), diag_fp.data());
 		if (NativePassCapture::Active()) {
 			capture_pass(op, count, indirect, dispatch);
 		}
@@ -4856,10 +5032,14 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 		}
 	};
+	std::function<void()> live_sync_hook; // the live sync test ($HOME/kyty-sync): one barrier, set after emit_barrier
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 	std::function<void()> hudless_hook; // (set below, once emit_barrier_raw exists)
 #endif
 	auto skip_draw = [&]() {
+		if (live_sync_hook && !m_compute_ring && Libs::LibKernel::Diag::LiveSyncMode() >= 2) {
+			live_sync_hook(); // sync level 2: the GPU is idle and flushed before every draw
+		}
 		fix_display_dcc();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 		if (!m_compute_ring && NativeUpscaler::TaaBoundaryBeforeDispatch()) {
@@ -4916,7 +5096,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 			}
 			r.inspected.push_back(snap);
 		}
-		return !m_skip_ps.empty() && m_skip_ps.count(ps) != 0;
+		const bool user_skip = UserSkipPs(ps);
+		RibbonNote(ps, user_skip);
+		CensusNote(ps);
+		return (!m_skip_ps.empty() && m_skip_ps.count(ps) != 0) || user_skip || Libs::LibKernel::Diag::LiveSkipPs(ps & 0xffffffffffffull);
 	};
 
 	// Indirect arguments are often written by the CP itself just before (DMA_DATA copying a GDS counter,
@@ -5342,6 +5525,13 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 	};
 	auto fail = [&](uint32_t op, uint32_t dw, RefuseWhy why = RefuseWhy::Unknown) {
 		note_refusal(op, dw, why);
+		{
+			// The log line that follows says "unknown packet op" for every refusal; this one names the real reason.
+			static std::atomic<uint32_t> named {0};
+			if (named.fetch_add(1, std::memory_order_relaxed) < 24u) {
+				std::fprintf(stderr, "native shadow: buffer refused at dw %u, op 0x%02x, reason: %s\n", dw, op, RefuseWhyName(why));
+			}
+		}
 		r.ok         = false;
 		r.unknown_op = op;
 		r.unknown_dw = dw;
@@ -6012,11 +6202,33 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 		emit_barrier(pfp);
 		return std::nullopt;
 	};
+	live_sync_hook = [&]() {
+		if (cond.active || m_compute_ring) {
+			return;
+		}
+		if (m_fence_va == 0) {
+			static bool warned = false;
+			if (!warned) {
+				warned = true;
+				std::fprintf(stderr, "diag SYNC: no fence address, so no barrier can be added\n");
+			}
+			return;
+		}
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+		body.push_back((4u << 8u) | 7u); // CS_PARTIAL_FLUSH
+		emit_barrier(true);
+		Libs::LibKernel::Diag::LiveSyncNote();
+	};
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 	// Frame generation's HUD-less frame, ahead of the title's UI composite: its dispatch (compute SH registers), the
 	// copies written back to memory (the presenter reads them after this frame's flip), the title's registers back.
 	hudless_hook = [&]() {
 		if (!labels || cond.active || !NativeUpscaler::FgHudlessWanted()) {
+			static unsigned hook_n = 0;
+			if (++hook_n == 1 || hook_n == 1000) {
+				std::fprintf(stderr, "[native upscaler] {\"event\":\"hudless_hook_off\",\"count\":%u,\"labels\":%d,\"cond\":%d,\"wanted\":%d}\n", hook_n, labels ? 1 : 0, cond.active ? 1 : 0,
+				        NativeUpscaler::FgHudlessWanted() ? 1 : 0);
+			}
 			return;
 		}
 		const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
@@ -7904,6 +8116,10 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					}
 				}
 
+				// keep_taa_shader_hashes: a post pass of a state whose chain needs the title's resolved TAA (GTA VI focus view)
+				if (labels && !cond.active && !(header & 1u) && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 4 && NativeUpscaler::TaaWanted()) {
+					NativeUpscaler::NoteKeepTaaShader(raster_ps, 0, bptr[0]);
+				}
 				if (!skipped && labels && !cond.active && !(header & 1u) && body_count >= 1 && bptr[0] >= 3 && bptr[0] <= 6 && NativeUpscaler::TaaWanted() &&
 				    NativeUpscaler::CompositeDrawCount(bptr[0]) && NativeUpscaler::CompositeShaderMatch(raster_ps)) {
 					uint32_t ud[16] {}, have = 0;
@@ -8128,6 +8344,8 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 					const uint64_t cs_va =
 					    (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
 					uint32_t left = 0;
+					// keep_taa_shader_hashes: GTA VI's focus-view depth of field runs as compute after the TAA
+					NativeUpscaler::NoteKeepTaaShader(cs_va, 1, 0);
 					// A TAA title (taa_paths_v1 / taa_static_v1): its TAA pass is recognised here and queued for TakeBoundary,
 					// on whichever ring the title runs it (ASTRO BOT resolves on its asynchronous compute queues).
 					if (NativeUpscaler::TaaDispatchInterested(cs_va, m_compute_ring)) {
@@ -8153,6 +8371,9 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 				cap_grid[0] = body_count >= 1 ? bptr[0] : 0;
 				cap_grid[1] = body_count >= 2 ? bptr[1] : 0;
 				cap_grid[2] = body_count >= 3 ? bptr[2] : 0;
+				if (live_sync_hook && !m_compute_ring && Libs::LibKernel::Diag::LiveSyncMode() >= 3) {
+					live_sync_hook(); // sync level 3: also before every dispatch
+				}
 				log_draw(op, body_count >= 1 ? bptr[0] : 0, 0, true);
 				// KYTY_NATIVE_GPU_INSPECT_PS names a compute shader too: its user data, as for a draw.
 				if (const uint64_t cs = (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) |
@@ -8164,6 +8385,32 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						snap.ps_user_data[i] = reg(sh, 0x240u + i);
 					}
 					r.inspected.push_back(snap);
+				}
+				// KYTY_NATIVE_GPU_SKIP_CS=0xADDR[,0xADDR...]: dispatches of these compute shaders are left out (to find which pass
+				// causes an artifact; the addresses are the "compute shader 0x..." lines of the KYTY_DIAG draw census).
+				if (static const std::set<uint64_t> skip_cs = [] {
+					    std::set<uint64_t> out;
+					    if (const char* list = std::getenv("KYTY_NATIVE_GPU_SKIP_CS")) {
+						    for (const char* p = list; *p != '\0';) {
+							    char* end = nullptr;
+							    out.insert(std::strtoull(p, &end, 0));
+							    if (end == p) break;
+							    p = *end == ',' ? end + 1 : end;
+						    }
+						    std::fprintf(stderr, "native shadow: leaving dispatches of %zu compute shader(s) out: %s\n", out.size(), list);
+					    }
+					    return out;
+				    }();
+				    !skip_cs.empty() && !cond.active &&
+				    skip_cs.count((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u)) != 0) {
+					stats.dispatches++;
+					break;
+				}
+				// Live: a compute shader on the $HOME/kyty-skip-ps list (KYTY_DIAG=1) is left out of the dispatch.
+				if (!cond.active &&
+				    Libs::LibKernel::Diag::LiveSkipPs(((static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u)) & 0xffffffffffffull)) {
+					stats.dispatches++;
+					break;
 				}
 				// KYTY_NATIVE_GPU_SPIN_PACER=skip: a one-group dispatch of a spin pacer (IsSpinPacerShader) is left
 				// out; the frame goes on at the GPU's own pace and its flips at the vblanks.
@@ -8208,13 +8455,21 @@ Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
 						}
 					} else
 #endif
-					pass_on(dw, size, body_before, segs_before, in_place);
+					if (live_sync_hook && Libs::LibKernel::Diag::LiveSyncMode() >= 1) {
+						// A barrier is added after this dispatch, so it goes into the body now and not as an in-place run.
+						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
+					} else {
+						pass_on(dw, size, body_before, segs_before, in_place);
+					}
 				}
 				stats.dispatches++;
 				collect_refs();
 #if defined(KYTY_ENABLE_EXPERIMENTAL_NATIVE_UPSCALER) && defined(__linux__)
 				if (upscaler_hit && !NativeUpscaler::TaaBoundaryBeforeDispatch()) emit_upscaler_boundary(upscaler);
 #endif
+				if (live_sync_hook && !m_compute_ring && Libs::LibKernel::Diag::LiveSyncMode() >= 1) {
+					live_sync_hook(); // sync level 1: the dispatch's results are written and flushed before what follows
+				}
 				break;
 			}
 			case IT_ACQUIRE_MEM:

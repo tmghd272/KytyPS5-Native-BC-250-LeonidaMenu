@@ -145,10 +145,13 @@ void SaveMenuChoice() {
 // the launcher, because the title sizes its frame for them.
 void StepUpscaling(int item, int step) {
 	using namespace NativeUpscaler;
-	if (item == UpItemFrameGen) { // Off <-> FSR 3 (2x), live: the next flip
-		// (Dynamic uses the same memory as 2x and is not offered: development only, KYTY_FRAMEGEN=fsr3_dynamic.)
-		const int n = FrameGen() == FrameGenMode::Fsr3Dynamic ? static_cast<int>(FrameGenMode::Count) : static_cast<int>(FrameGenMode::Fsr3Dynamic);
-		SetFrameGen(static_cast<FrameGenMode>((static_cast<int>(FrameGen()) + (step < 0 ? n - 1 : 1)) % n));
+	if (item == UpItemFrameGen) { // Off -> FSR 3 (2x) -> FSR 3 (match refresh rate), live: the next flip, the same choices as the launcher
+		const int n    = static_cast<int>(FrameGenMode::Count);
+		auto      next = static_cast<FrameGenMode>((static_cast<int>(FrameGen()) + (step < 0 ? n - 1 : 1)) % n);
+		if (!FrameGenModeSupported(next)) { // e.g. GTA VI: only the fixed 2x; skip the mode instead of landing back on the current one
+			next = static_cast<FrameGenMode>((static_cast<int>(next) + (step < 0 ? n - 1 : 1)) % n);
+		}
+		SetFrameGen(next);
 		SaveMenuChoice();
 		g_revision.fetch_add(1, std::memory_order_acq_rel);
 		return;
@@ -1044,7 +1047,7 @@ void DrawGameMenu(vk::Extent2D extent) {
             } else if (FrameGen() == FrameGenMode::Fsr3) {
                 ImGui::TextWrapped("Frame generation: one interpolated frame between real frames (FSR 3.1); the game runs at half the refresh rate.");
             } else if (FrameGen() == FrameGenMode::Fsr3Dynamic) {
-                ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the refreshes the game misses; none at 60 FPS.");
+                ImGui::TextWrapped("Frame generation: interpolated frames (FSR 3.1) only for the display refreshes the game does not render itself, at the virtual refresh rate. None are added when the game already reaches it.");
             }
             if (level > 15) {
                 ImGui::TextWrapped("Below 1920 x 1080 (the game's lowest built-in level) is experimental.");
@@ -1061,7 +1064,8 @@ void DrawGameMenu(vk::Extent2D extent) {
                                "tight (with frame generation in particular). Choose it in the launcher before starting the game.");
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("Left / Right: switch upscaler (next frame). Preset and output resolution: game settings in the launcher.");
+            ImGui::TextWrapped("Left / Right: change the selected option (next frame). Render and output resolution, frame generation quality and Lossless Scaling "
+                               "are chosen in the launcher before the game starts; Lossless Scaling turns this frame generation off.");
             ImGui::PopStyleColor();
             ImGui::PopFont();
         }

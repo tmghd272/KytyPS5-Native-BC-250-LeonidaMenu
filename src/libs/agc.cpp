@@ -25,6 +25,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
+#include "kernel/diagRecorder.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -48,6 +49,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// KYTY_DIAG + KYTY_COUNT_HLE: the flight recorder prints each second's HLE call counts (kernel/diagRecorder.h).
+[[maybe_unused]] static const bool g_diag_hle_dump = ([] {
+	Libs::LibKernel::Diag::HleDump() = [](std::FILE* f) { Libs::DumpHleCounts(f, 1.0, 10); };
+	return true;
+})();
 
 namespace Libs::Graphics {
 
@@ -6089,6 +6096,7 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	EXIT_IF(g_renderer == nullptr);
 	Libs::Graphics::NativeGpu::ShadowNoteDcbSubmit();
+	Libs::LibKernel::Diag::NoteSubmit();
 	LogSubmit("dcb", queue, size_in_dwords);
 	if (Libs::Graphics::NativeGpu::ShadowThreaded()) {
 		// With native labels the continuation gets only what Kyty's command processor still runs. It

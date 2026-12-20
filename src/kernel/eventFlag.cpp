@@ -414,6 +414,7 @@ int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("event_flag_delete", ef, __builtin_return_address(0));
 	delete ef;
 
 	return OK;
@@ -484,6 +485,7 @@ int KYTY_SYSV_ABI KernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("event_flag_set", ef, __builtin_return_address(0), bit_pattern);
 	ef->Set(bit_pattern);
 
 	return OK;
@@ -509,6 +511,7 @@ int KYTY_SYSV_ABI KernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("event_flag_cancel", ef, __builtin_return_address(0), set_pattern);
 	ef->Cancel(set_pattern, num_wait_threads);
 
 	return OK;

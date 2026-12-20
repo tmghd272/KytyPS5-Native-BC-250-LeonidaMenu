@@ -101,6 +101,13 @@ struct TitleProfile {
 	uint64_t taa_composite_hash_hdr = 0;
 	uint32_t taa_composite_scene_format_hdr = 0;
 	bool taa_composite_ldr_hdr = false;
+	// "alternate_shader_hashes": other pixel shaders of the same composite (same table, scene T# and constants layout) the
+	// title swaps in for some states, e.g. GTA VI's focus view. Treated exactly like shader_hash.
+	std::vector<uint64_t> taa_composite_hash_alts;
+	// "keep_taa_shader_hashes": pixel or compute shaders of post passes that only run in a title state whose post chain cannot
+	// work on the unresolved, jittered scene the composite route leaves (GTA VI's focus view and pause blur). While one is
+	// drawn, the title's TAA keeps running and the composite upscales its resolved result.
+	std::vector<uint64_t> taa_keep_taa_hashes;
 	bool     taa_composite_ldr = false;      // the scene is display-referred (after tone mapping): no HDR, no auto exposure
 	std::vector<uint32_t> taa_composite_counts {4}; // the composite draw's vertex count(s) (DeS 4, GTA VI 3)
 	float    taa_near = 0.1f, taa_far = 10000.0f, taa_fov = 1.0f;
@@ -358,6 +365,16 @@ inline TitleProfile LoadTaaBlock(TitleProfile p, const Json* r, bool static_rout
                     }
                 }
             }
+			for (const char* key: {"alternate_shader_hashes", "keep_taa_shader_hashes"}) {
+				const Json* arr = JGet(composite, key);
+				if (arr == nullptr || !arr->is_array()) continue;
+				auto& dst = key[0] == 'a' ? p.taa_composite_hash_alts : p.taa_keep_taa_hashes;
+				for (const auto& e: *arr) {
+					const std::string a = JStr(&e);
+					const uint64_t v = a.empty() ? 0 : std::strtoull(a.c_str(), nullptr, 16);
+					if (v != 0) dst.push_back(v);
+				}
+			}
 			p.taa_composite_hash = std::strtoull(hash.c_str(), nullptr, 16);
 		}
 	}

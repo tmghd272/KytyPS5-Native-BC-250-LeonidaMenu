@@ -29,7 +29,7 @@ internal sealed partial class ConsoleWindow
     private void AddAudioSettings(StackPanel content)
     {
         var options = _preferences.Audio;
-        content.Children.Add(Note("Dashboard audio is shared by all games. Music and interface sounds have independent volume and mute controls."));
+        content.Children.Add(Note("Sounds played by the launcher menus. They apply to all games."));
         void Toggle(string title, Func<bool> get, Action<bool> set)
         {
             var row = Setting(title, get() ? "On" : "Off");
@@ -41,17 +41,6 @@ internal sealed partial class ConsoleWindow
             }
             row.Click += (_, _) => Change(1); _adjust[row] = Change; content.Children.Add(row);
         }
-        Toggle("Background music", () => options.MusicEnabled, enabled => options.MusicEnabled = enabled);
-        var theme = Setting("Music theme", MusicLibrary.Themes.First(t => t.Id == options.Theme).Title, "All four requested compositions, plus your custom music.");
-        theme.Click += (_, _) => ShowMusicThemes();
-        _adjust[theme] = direction =>
-        {
-            var index = Array.FindIndex(MusicLibrary.Themes, t => t.Id == options.Theme);
-            SelectMusicTheme(MusicLibrary.Themes[(index + direction + MusicLibrary.Themes.Length) % MusicLibrary.Themes.Length].Id);
-            UpdateRowValue(theme, MusicLibrary.Themes.First(t => t.Id == options.Theme).Title);
-        };
-        content.Children.Add(theme);
-        AddVolumeSlider(content, "Music volume", () => options.MusicVolume, value => options.MusicVolume = value);
         Toggle("Interface sounds", () => options.SoundsEnabled, enabled => options.SoundsEnabled = enabled);
         AddVolumeSlider(content, "Interface sounds volume", () => options.SoundsVolume, value => options.SoundsVolume = value);
         var test = Setting("Test sound", SoundLabel(_testSound), "Select to preview. Left / right chooses another effect, including separate previous and next sounds.");
@@ -63,12 +52,6 @@ internal sealed partial class ConsoleWindow
             UpdateRowValue(test, SoundLabel(_testSound)); _audio.Sounds.Preview(_testSound);
         };
         content.Children.Add(test);
-        var import = Setting("Import local music", "Choose file", "Import for the selected theme. MP3, OGG, FLAC, WAV, M4A, AAC and Opus are supported.");
-        import.Click += (_, _) => BrowseFolder(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ImportMusic, files: true);
-        content.Children.Add(import);
-        _musicCredit = Text("", 16, "#A7B9CE"); content.Children.Add(_musicCredit); UpdateMusicCredit();
-        var credits = Setting("Music sources & credits", "View", "Links to the artists' free downloads on OverClocked ReMix.");
-        credits.Click += (_, _) => ShowMusicCredits(); content.Children.Add(credits);
         _audioStatus = Text(_audio.Status, 15, "#A7B9CE"); content.Children.Add(_audioStatus);
         _saveStatus.Text = "Audio changes take effect immediately.";
     }

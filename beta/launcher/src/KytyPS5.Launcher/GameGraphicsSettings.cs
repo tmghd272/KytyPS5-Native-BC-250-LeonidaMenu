@@ -523,6 +523,7 @@ internal static class GameGraphicsSettings
             "Vegetation, Terrain & Hair",
             "Ray Tracing",
             "Post-Processing",
+            "Fixes",
         ],
         Settings:
         [
@@ -655,6 +656,11 @@ internal static class GameGraphicsSettings
             new("sharpen_intensity", "Post-Processing", "Sharpening Intensity",
                 "Runtime post-process sharpening strength (0xbf0e548).",
                 GraphicsControlKind.FloatSlider, GraphicsApplyMode.Live, null, 0.0, 1.0, 0.05, 0.15, ""),
+
+            // 8. Fixes
+            new("blood_ribbon_fix", "Fixes", "Hide Blood Ribbon Artifact",
+                "Leaves out the three effect shaders that draw the oversized red ribbon. Some blood effects are hidden too.",
+                GraphicsControlKind.Toggle, GraphicsApplyMode.Live, null, 0, 1, 1, 0, ""),
         ]);
 
     private static GameGraphicsProfile BuildYoteiProfile() => new(

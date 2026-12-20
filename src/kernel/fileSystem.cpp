@@ -1,4 +1,5 @@
 #include "kernel/fileSystem.h"
+#include "kernel/diagRecorder.h"
 
 #include "common/archive.h"
 #include "common/assert.h"
@@ -707,6 +708,7 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 
 int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
+	Libs::LibKernel::Diag::ReadScope diag_read(nbytes);
 
 	if (d < DESCRIPTOR_MIN) {
 		return KERNEL_ERROR_EPERM;
@@ -841,6 +843,7 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
 	PRINT_NAME();
+	Libs::LibKernel::Diag::ReadScope diag_read(nbytes);
 
 	if (d < DESCRIPTOR_MIN) {
 		return KERNEL_ERROR_EPERM;
@@ -931,6 +934,7 @@ static int ValidateIovecs(const KernelIovec* iov, int iovcnt, int64_t offset,
 
 int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
 	PRINT_NAME();
+	Libs::LibKernel::Diag::ReadScope diag_read(0);
 
 	std::vector<KernelIovec> buffers;
 	size_t                   total = 0;

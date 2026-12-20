@@ -1557,6 +1557,22 @@ int KYTY_SYSV_ABI SaveDataConvert(const SaveDataConvert* convert) {
 	return OK;
 }
 
+// sceSaveDataGetConvertProgress: how far a SaveDataConvert call has gotten. Kyty's SaveDataConvert() above runs to completion
+// before it returns, so by the time a title can call this there is nothing left in progress: report 100% done, no error.
+int KYTY_SYSV_ABI SaveDataGetConvertProgress(int32_t user_id, const SceSaveDataDirName* dir_name, float* progress) {
+	PRINT_NAME();
+
+	if (dir_name == nullptr || !valid_path_component(dir_name->data) || progress == nullptr) {
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	if (user_id < 0) {
+		return SAVE_DATA_ERROR_INVALID_LOGIN_USER;
+	}
+
+	*progress = 1.0f;
+	return OK;
+}
+
 int KYTY_SYSV_ABI SaveDataBackup(const SaveDataBackup* backup) {
 	PRINT_NAME();
 
@@ -1695,6 +1711,7 @@ LIB_DEFINE(InitSaveDataNative_1) {
 	LIB_FUNC("WAzWTZm1H+I", ::Libs::SaveData::SaveDataTransferringMount);
 	LIB_FUNC("RjMlsR8EXrw", ::Libs::SaveData::SaveDataTransferringMount);
 	LIB_FUNC("z1JA8-iJt3k", ::Libs::SaveData::SaveDataBackup);
+	LIB_FUNC("8EA5OMIL1lQ", ::Libs::SaveData::SaveDataGetConvertProgress);
 	LIB_FUNC("uW4vfTwMQVo", ::Libs::SaveData::SaveDataUmount2);
 	LIB_FUNC("S1GkePI17zQ", ::Libs::SaveData::SaveDataDelete);
 	LIB_FUNC("85zul--eGXs", ::Libs::LibKernel::OnHostStack<&::Libs::SaveData::SaveDataSetParam>::Call);
@@ -1727,6 +1744,7 @@ LIB_DEFINE(InitSaveData_1) {
 	LIB_FUNC("WAzWTZm1H+I", SaveData::SaveDataTransferringMount);
 	LIB_FUNC("RjMlsR8EXrw", SaveData::SaveDataTransferringMount);
 	LIB_FUNC("z1JA8-iJt3k", SaveData::SaveDataBackup);
+	LIB_FUNC("8EA5OMIL1lQ", SaveData::SaveDataGetConvertProgress);
 	LIB_FUNC("uW4vfTwMQVo", SaveData::SaveDataUmount2);
 	LIB_FUNC("S1GkePI17zQ", SaveData::SaveDataDelete);
 	LIB_FUNC("85zul--eGXs", ::Libs::LibKernel::OnHostStack<&SaveData::SaveDataSetParam>::Call);

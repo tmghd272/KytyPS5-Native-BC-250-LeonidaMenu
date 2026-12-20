@@ -443,6 +443,7 @@ struct Presenter::Impl {
 		uint64_t                tick  = 0;
 		bool                    guides_ok = false;
 		NativeUpscaler::FgFrame guides {};
+		uint32_t                run = 0; // real frames in a row (this one included) that came with guides
 	};
 	bool EnqueueDynamic(Frame& real);
 	bool DynamicTick();
@@ -479,6 +480,7 @@ struct Presenter::Impl {
 	Frame*                               fg_real = nullptr;
 	std::deque<FgReal>                   fg_reals;            // dynamic: arrived real frames, the newest last
 	std::deque<uint64_t>                 fg_gaps;             // their recent arrival gaps, in ticks
+	uint32_t                             fg_last_run = 0;     // FgReal::run of the newest arrived real frame
 	uint64_t                             fg_tick   = 0;       // DynamicTick count
 	const Frame*                         fg_pair_a = nullptr; // the pair the generator holds (last Advance)
 	const Frame*                         fg_pair_b = nullptr;
@@ -1488,6 +1490,7 @@ void Presenter::Impl::FlushDynamic() {
 	for (auto& r: fg_reals) queued.push_back(r.frame);
 	fg_reals.clear();
 	fg_gaps.clear();
+	fg_last_run = 0;
 	fg_pair_a = fg_pair_b = nullptr;
 	Frame* previously_shown = layers[0].frame;
 	const bool replaced = newest != previously_shown;
@@ -1521,6 +1524,8 @@ bool Presenter::Impl::EnqueueDynamic(Frame& real) {
 	g_dyn.arrived++;
 	g_dyn.untagged += real.fg_boundary == 0 ? 1 : 0;
 	r.guides_ok = fg->TakeGuides(&r.guides, real.fg_boundary);
+	r.run       = r.guides_ok ? fg_last_run + 1 : 0;
+	fg_last_run = r.run;
 	if (!fg_reals.empty()) {
 		fg_gaps.push_back(std::max<uint64_t>(1, r.tick - fg_reals.back().tick));
 		while (fg_gaps.size() > 8) fg_gaps.pop_front();
@@ -1609,7 +1614,11 @@ bool Presenter::Impl::DynamicTick() {
 	Frame* generated = nullptr;
 	bool   shown     = false;
 	bool   dumping   = false;
-	if (usable && ready && wanted) {
+	// Menus and loading screens deliver guides for only some of their frames. A generated frame between such pairs does
+	// not match the real frames around it and shows as flicker, so generation waits for a steady run of guided frames
+	// (a third of a second at 30 per second) and stops at the first frame without them; the nearer real frame is shown.
+	constexpr uint32_t kSteadyGuidedRun = 10;
+	if (usable && ready && wanted && B->run >= kSteadyGuidedRun) {
 		if (command == nullptr) command = &present_scheduler.BeginCommand();
 		const vk::Extent2D out_extent = fg->OutputExtent(extent);
 		generated        = frames.Acquire(out_extent, B->frame->image.format);

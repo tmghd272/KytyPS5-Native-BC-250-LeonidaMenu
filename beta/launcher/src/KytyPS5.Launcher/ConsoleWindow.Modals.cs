@@ -23,8 +23,13 @@ internal sealed partial class ConsoleWindow
         else _scene.Children.Remove(_modal);
         _modalRows.Clear(); _editor = null; _modalKey = null;
         var stack = new StackPanel { Spacing = 18 };
-        stack.Children.Add(Text(title, 39, weight: FontWeight.Light));
-        if (!string.IsNullOrEmpty(description)) stack.Children.Add(Text(description, 19, "#C3C8D0"));
+        var heading = Text(title, 39, weight: FontWeight.Light); heading.HorizontalAlignment = HorizontalAlignment.Center; heading.TextAlignment = TextAlignment.Center;
+        stack.Children.Add(heading);
+        if (!string.IsNullOrEmpty(description))
+        {
+            var sub = Text(description, 19, "#C3C8D0"); sub.HorizontalAlignment = HorizontalAlignment.Center; sub.TextAlignment = TextAlignment.Center;
+            stack.Children.Add(sub);
+        }
         var layout = new Grid { RowDefinitions = new("*,Auto") };
         layout.Children.Add(stack);
         _modal = new Border { Background = new LinearGradientBrush
@@ -47,22 +52,43 @@ internal sealed partial class ConsoleWindow
     {
         var buttons = new List<Button>();
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14 };
+        var dialog = stack.HorizontalAlignment == HorizontalAlignment.Center;
+        if (dialog) { row.HorizontalAlignment = HorizontalAlignment.Center; row.Margin = new(0, 14, 0, 0); }
         foreach (var (label, action) in actions)
         {
-            var button = Button(label, action); buttons.Add(button); row.Children.Add(button);
+            var button = Button(label, action, dialog ? "dlg" : ""); buttons.Add(button); row.Children.Add(button);
         }
         _modalRows.Add(buttons); stack.Children.Add(row);
+    }
+
+    /// <summary>Small questions and notices sit on a centred card instead of the left edge of the screen.</summary>
+    private StackPanel BeginDialog(string title, string description)
+    {
+        var stack = BeginModal(title, description);
+        stack.Spacing = 14; stack.Width = 680; stack.HorizontalAlignment = HorizontalAlignment.Center;
+        if (stack.Parent is Grid layout)
+        {
+            layout.Children.Remove(stack);
+            layout.Children.Add(new Border
+            {
+                Width = 800, Padding = new(60, 46), CornerRadius = new(24),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Background = Brush("#CC15171B"), BorderBrush = Brush("#26FFFFFF"), BorderThickness = new(1),
+                Child = stack,
+            });
+        }
+        return stack;
     }
 
     private void Message(string title, string description)
     {
         _audio.Sounds.Request(UiSound.Error);
-        var stack = BeginModal(title, description); ModalButtons(stack, ("OK", CloseModal)); Focus(_modalRows[0][0]);
+        var stack = BeginDialog(title, description); ModalButtons(stack, ("OK", CloseModal)); Focus(_modalRows[0][0]);
     }
 
     private void Confirm(string title, string description, string confirm, Action action)
     {
-        var stack = BeginModal(title, description);
+        var stack = BeginDialog(title, description);
         ModalButtons(stack, ("Cancel", CloseModal), (confirm, () => { CloseModal(); action(); })); Focus(_modalRows[0][0]);
     }
 
@@ -283,33 +309,47 @@ internal sealed partial class ConsoleWindow
         }
     }
 
-    /// <summary>One row of the Control Centre: a title and a short grey line under it, drawn like the Settings rows.</summary>
-    private void MenuRow(StackPanel stack, string title, string description, Action action, bool warning = false)
+    /// <summary>One card of the Control Centre: an icon tile, a title with a short grey line, and an arrow.</summary>
+    private void MenuRow(StackPanel stack, string icon, string title, string description, Action action, bool warning = false, bool newGroup = false)
     {
-        var row = Button(title, action, "psRow");
-        var content = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center, Margin = new(24, 8) };
-        content.Children.Add(Text(title, 25, warning ? "#FFA79E" : "#F5F6FA")); content.Children.Add(Text(description, 16, "#9AA1AD"));
-        row.Content = content; row.MinHeight = 76; row.Width = 700; row.HorizontalAlignment = HorizontalAlignment.Left;
+        var row = Button(title, action, "ccRow");
+        if (warning) row.Classes.Add("danger");
+        var tile = new Border
+        {
+            Width = 52, Height = 52, CornerRadius = new(12), VerticalAlignment = VerticalAlignment.Center,
+            Background = Brush(warning ? "#33FF8A7E" : "#2AFFFFFF"),
+            Child = new TextBlock { Text = icon, FontSize = 24, Foreground = Brush(warning ? "#FFA79E" : "#DDE3EE"),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
+        };
+        var text = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        text.Children.Add(Text(title, 24, warning ? "#FFA79E" : "#F5F6FA", FontWeight.Medium));
+        text.Children.Add(Text(description, 15, "#9AA1AD"));
+        var arrow = Text("›", 30, "#7E8794"); arrow.VerticalAlignment = VerticalAlignment.Center;
+        var grid = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 20, Margin = new(20, 12) };
+        grid.Children.Add(tile); Grid.SetColumn(text, 1); grid.Children.Add(text); Grid.SetColumn(arrow, 2); grid.Children.Add(arrow);
+        row.Content = grid; row.HorizontalAlignment = HorizontalAlignment.Stretch;
+        if (newGroup) row.Margin = new(0, 22, 0, 0);
         Avalonia.Automation.AutomationProperties.SetName(row, title);
         _modalRows.Add([row]); stack.Children.Add(row);
     }
 
     private void ShowSystem()
     {
-        var stack = BeginModal("Control Centre", _gameProcess is null ? "KytyPS5  ·  Ready to play" : "KytyPS5  ·  A game is running");
-        stack.Spacing = 4;
-        MenuRow(stack, "Default Settings", "Settings used by every game without its own profile", () => { CloseModal(); ShowSettings(null); });
-        MenuRow(stack, "Session Log", "Output from the most recent game session", ShowLog);
-        MenuRow(stack, "Open Terminal", "Open a Konsole window", () => { CloseModal(); StartTool("/usr/bin/konsole"); });
+        var stack = BeginModal("Control Centre", _gameProcess is null ? "" : "A game is running");
+        // Centred panel: heading in the middle, cards grouped by purpose, power actions set apart at the bottom.
+        stack.Spacing = 8; stack.Width = 760; stack.HorizontalAlignment = HorizontalAlignment.Center; stack.VerticalAlignment = VerticalAlignment.Center;
+        if (stack.Children.Count > 1 && stack.Children[1] is TextBlock sub) sub.Margin = new(0, 0, 0, 10);
+        MenuRow(stack, "⚙", "Default Settings", "Settings used by every game without its own profile", () => { CloseModal(); ShowSettings(null); });
+        MenuRow(stack, "≡", "Session Log", "Output from the most recent game session", ShowLog);
+        MenuRow(stack, ">_", "Open Terminal", "Open a Konsole window", () => { CloseModal(); StartTool("/usr/bin/konsole"); });
+        var powerStart = _modalRows.Count;
         if (_gameProcess is not null)
-            MenuRow(stack, "Stop Game", "Close the running game", () => Confirm("Stop Game?", "Any unsaved progress will be lost.", "Stop Game", () => StopGame()), true);
+            MenuRow(stack, "■", "Stop Game", "Close the running game", () => Confirm("Stop Game?", "Any unsaved progress will be lost.", "Stop Game", () => StopGame()), true);
         if (File.Exists((Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control")))
-            MenuRow(stack, "Return to Desktop Mode", "Close this session and open the desktop",
+            MenuRow(stack, "⇦", "Return to Desktop Mode", "Close this session and open the desktop",
                 () => Confirm("Return to Desktop Mode?", "Save your game first. This session will close and the desktop will open.", "Switch to Desktop", () => StartTool("/usr/bin/pkexec", (Environment.GetEnvironmentVariable("KYTYPS5_SESSION_CONTROL") ?? "/var/lib/kyty-beta-system/session/ps5-minimal-control"), "desktop")));
-        MenuRow(stack, "Exit KytyPS5", "Close the launcher", () => Confirm("Exit KytyPS5?", _gameProcess is null ? "The launcher will close." : "The running game will be stopped, then the launcher will close.", "Exit", () => { StopGame(); _closing = true; Close(); }), true);
-        MenuRow(stack, "Shut Down", "Power off this computer", () => Confirm("Shut Down?",
-            _gameProcess is null ? "The computer will power off." : "Save your game first. The computer will power off.",
-            "Shut Down", () => StartTool("/usr/bin/systemctl", "--no-ask-password", "poweroff")), true);
+        MenuRow(stack, "✕", "Exit KytyPS5", "Close the launcher", () => Confirm("Exit KytyPS5?", _gameProcess is null ? "The launcher will close." : "The running game will be stopped, then the launcher will close.", "Exit", () => { StopGame(); _closing = true; Close(); }), true);
+        _modalRows[powerStart][0].Margin = new(0, 22, 0, 0); // power and session actions sit apart from the tools above
         Focus(_modalRows[0][0]);
     }
 

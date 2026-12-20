@@ -4,6 +4,7 @@
 // at real mfsr2 boundaries. UI requests can only change the pending choice.
 #include "graphics/native_gpu/upscaler/fgQuality.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace NativeUpscaler::PssrLive {
@@ -48,7 +49,17 @@ inline constexpr long kFgPauseGttMarginMiB = 768;
 inline constexpr double kFgStartMaxPsi = 5.0;
 inline constexpr double kFgPauseMaxPsi = 15.0;
 
+// Keep-on mode (file ~/kyty-fg-keep-on, set by the memory sampler): frame generation pauses and waits only close to a real
+// out-of-memory, not at the default margins. The kernel evicts GPU buffers when memory truly runs out, so this trades
+// stability under extreme pressure for fewer pauses.
+inline std::atomic<bool> g_fg_relaxed {false};
 inline bool FgStartSafe(long avail_mib, long gtt_mib, long gtt_limit_mib, double stall_avg10, long need_mib) {
+	if (g_fg_relaxed.load(std::memory_order_relaxed)) {
+		if (avail_mib < 300 || gtt_mib < 0 || gtt_limit_mib <= 0 || need_mib < 0) return false;
+		if (avail_mib - need_mib < 192) return false;
+		if (gtt_mib > gtt_limit_mib - 384 - need_mib) return false;
+		return stall_avg10 >= 0 && stall_avg10 < 40.0;
+	}
 	if (avail_mib < kFgStartAvailMiB) return false;
 	if (gtt_mib < 0 || gtt_limit_mib <= 0 || need_mib < 0) return false;
 	if (avail_mib - need_mib < kFgPauseAvailMiB + kFgStartHysteresisMiB) return false;
@@ -57,6 +68,7 @@ inline bool FgStartSafe(long avail_mib, long gtt_mib, long gtt_limit_mib, double
 	return true;
 }
 inline bool FgKeepSafe(long avail_mib, long gtt_mib, long gtt_limit_mib) {
+	if (g_fg_relaxed.load(std::memory_order_relaxed)) return avail_mib >= 160 && gtt_mib >= 0 && gtt_limit_mib > 0 && gtt_mib <= gtt_limit_mib - 256;
 	if (avail_mib < kFgPauseAvailMiB || gtt_mib < 0 || gtt_limit_mib <= 0) return false;
 	if (gtt_mib > gtt_limit_mib - kFgPauseGttMarginMiB) return false;
 	return true;

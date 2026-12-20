@@ -2047,6 +2047,22 @@ public:
 		return n;
 	}
 
+	// WriteGuest without waiting: 0 when the lock is held elsewhere (for the PM4 translator, as TryReadGuest).
+	uint64_t TryWriteGuest(uint64_t vaddr, const void* src, uint64_t size) {
+		std::unique_lock<std::mutex> lock(m_lock, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			return 0;
+		}
+		auto it = FindViewUnlocked(vaddr);
+		if (it == m_views.end()) {
+			return 0;
+		}
+		const uint64_t skip = vaddr - it->first;
+		const uint64_t n    = std::min(size, it->second.size - skip);
+		std::memcpy(m_alias + it->second.offset + skip, src, n);
+		return n;
+	}
+
 	// True (once) when the GPU has written into the dummy buffer since the last call, i.e. a
 	// submission wrote to guest memory that was not resident; the dummy is cleared again. Call it
 	// only while the GPU is idle.

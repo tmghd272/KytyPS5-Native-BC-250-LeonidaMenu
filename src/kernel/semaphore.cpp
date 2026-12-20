@@ -459,6 +459,7 @@ int KYTY_SYSV_ABI KernelDeleteSema(KernelSema sem) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("sema_delete", sem, __builtin_return_address(0));
 	delete sem;
 
 	return OK;
@@ -513,6 +514,7 @@ int KYTY_SYSV_ABI KernelSignalSema(KernelSema sem, int count) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("sema_signal", sem, __builtin_return_address(0), static_cast<uint64_t>(count));
 	auto result = sem->Signal(count);
 
 	int ret = OK;
@@ -535,6 +537,7 @@ int KYTY_SYSV_ABI KernelCancelSema(KernelSema sem, int count, int* threads) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
+	LongWait::NoteSignal("sema_cancel", sem, __builtin_return_address(0), static_cast<uint64_t>(count));
 	auto result = sem->Cancel(count, threads);
 
 	int ret = OK;
